@@ -133,14 +133,22 @@ def resolve_confusion(
             machine_cache = read_machine()
         machine_confusion, machine_notes = machine_cache
         confusion[name] = machine_confusion.get(name)
-        tiers[name] = TIER_MACHINE
-        notes[name] = machine_notes.get(name) or "machine state (no provenance note)"
         if confusion[name] is None:
+            # No tier could answer: the label must say so. Writing "machine"
+            # here would claim a source that has no value and would keep the
+            # ``missing`` list below permanently empty (dead code).
+            tiers[name] = TIER_MISSING
+            notes[name] = machine_notes.get(name) or (
+                "unavailable: no confusion matrix in results, namespace or machine state"
+            )
             log_callable(
                 f"[{name}] no confusion matrix in results, namespace or machine state; "
                 "the qubit will be reported as failed",
                 level="warning",
             )
+        else:
+            tiers[name] = TIER_MACHINE
+            notes[name] = machine_notes.get(name) or "machine state (no provenance note)"
 
     missing = [name for name, tier in tiers.items() if tier == TIER_MISSING]
     if missing:

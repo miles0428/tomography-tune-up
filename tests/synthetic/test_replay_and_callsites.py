@@ -21,6 +21,17 @@ Four tests, each pinned to one failure mode:
   real ``analyse_data`` source twice, with the recorded matrix in the results
   and a different matrix in the machine, and asserts E_corr and the outcome are
   reproduced while the provenance label is not overwritten.
+* ``test_resolve_confusion_labels_unanswered_qubits_missing`` (FIX-03 F1) pins
+  the ``missing`` tier and keeps the aggregated missing-list warning live.
+* ``test_analyse_data_without_any_confusion_source_fails_without_correction``
+  (FIX-03 F3a) asserts that three empty tiers fail the qubit and that no matrix
+  is substituted (E_corr is bit-identical to E_raw).
+* ``test_node_b_analyse_data_replay_uses_the_recorded_confusion`` (FIX-03 F2)
+  is the node-B twin of the NEW-1 test; it counts machine reads and requires
+  zero of them on the replay.
+* ``test_confusion_and_amplitude_fallbacks_are_not_silent`` (FIX-03 F3b)
+  requires the namespace/machine confusion fallbacks to name their tier and the
+  amplitude machine fallback to log at warning level.
 
 Tag rules and the grouping regex are imported, never rewritten here. No
 hardware, no Quam state, no QOP.
@@ -42,6 +53,8 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "qualibration_graphs" / "superconducting"))
 
+from dataclasses import asdict
+
 from calibration_utils.tomography_analysis import analysis as analysis_analysis  # noqa: E402
 from calibration_utils.tomography_common.expectation import (  # noqa: E402
     ConfusionMatrixError,
@@ -51,11 +64,21 @@ from calibration_utils.tomography_common.ops import (  # noqa: E402
     ensure_tomography_operations,
 )
 from calibration_utils.tomography_common.replay import (  # noqa: E402
+    CONFUSION_FIELDS,
+    TIER_MACHINE,
+    TIER_MISSING,
+    TIER_NAMESPACE,
+    TIER_RESULTS,
     resolve_amplitude_before,
+    resolve_confusion,
 )
 from calibration_utils.tomography_prep import analysis as prep_analysis  # noqa: E402
 from fetcher_contract import fetch, grouping_pattern, sweep_axes  # noqa: E402
-from make_dataset import Injection, make_prep_dataset  # noqa: E402
+from make_dataset import (  # noqa: E402
+    Injection,
+    make_analysis_dataset,
+    make_prep_dataset,
+)
 
 NODE_A = (
     REPO
@@ -471,6 +494,254 @@ def test_analyse_data_replay_uses_the_recorded_confusion():
     )
     print(f"  |E_corr_L1 difference if the machine matrix were used| = {difference:.6f}")
     assert difference > 1e-3, "the moved matrix is too close to the recorded one to matter"
+
+
+def _analysis_parameters(**overrides):
+    """Return the parameter fields ``analyse_data``/``update_state`` of node B read."""
+    base = dict(
+        load_data_id=None,
+        min_confusion_contrast=0.10,
+        use_confusion_correction=True,
+        fit_with_phase=True,
+        min_contrast=1.6,
+        max_abs_prep_asymmetry=0.05,
+        success_tolerance_in_amplitude_factor=0.20,
+        max_abs_phase_offset=0.10,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+class _CountingResonator:
+    """Resonator stand-in that counts how often ``confusion_matrix`` is read."""
+
+    def __init__(self, confusion_matrix):
+        self._confusion_matrix = confusion_matrix
+        self.reads = 0
+
+    @property
+    def confusion_matrix(self):
+        """Return the matrix and count the access."""
+        self.reads += 1
+        return self._confusion_matrix
+
+
+class _CountingQubit(_FakeQubit):
+    """Fake qubit whose confusion-matrix reads are counted, not inferred."""
+
+    def __init__(self, name: str, confusion_matrix):
+        super().__init__(name, confusion_matrix=None)
+        self.resonator = _CountingResonator(confusion_matrix)
+
+
+def _node_analyse_data(path: Path, module, accept_name: str):
+    """Return the real ``analyse_data`` of ``path`` bound to ``module``'s chain."""
+    environment = {
+        "np": np,
+        "asdict": asdict,
+        "_read_confusion": _extract_node_function(
+            path,
+            "_read_confusion",
+            {"ConfusionMatrixError": ConfusionMatrixError, "confusion_elements": confusion_elements},
+        ),
+        "process_raw_dataset": module.process_raw_dataset,
+        "fit_raw_data": module.fit_raw_data,
+        accept_name: getattr(module, accept_name),
+        "log_fitted_results": module.log_fitted_results,
+        "resolve_confusion": resolve_confusion,
+    }
+    return _extract_node_function(path, "analyse_data", environment)
+
+
+# --------------------------------------------------------------------------- #
+# F1: a qubit no tier can answer must be labelled "missing", not "machine".
+# --------------------------------------------------------------------------- #
+def test_resolve_confusion_labels_unanswered_qubits_missing():
+    """All three tiers empty: tier is ``missing`` and the missing list is live."""
+    messages = []
+
+    def log(message, level=None):
+        """Collect a log line as ``node.log`` would."""
+        messages.append((level, str(message)))
+
+    confusion, notes, tiers = resolve_confusion(
+        ["q1", "q2"], None, None, None, lambda: ({}, {}), log
+    )
+
+    print("\n[F1] missing tiers:", tiers, "notes:", notes)
+    assert confusion == {"q1": None, "q2": None}
+    assert tiers == {"q1": TIER_MISSING, "q2": TIER_MISSING}, (
+        "a qubit with no confusion source was labelled with a tier that has no value"
+    )
+    assert notes["q1"].startswith("unavailable"), (
+        f"the provenance note still claims a source: {notes['q1']!r}"
+    )
+
+    warnings = [message for level, message in messages if level == "warning"]
+    assert any("no confusion matrix in results, namespace or machine state" in m for m in warnings)
+    aggregated = [m for m in warnings if "confusion matrix missing for" in m]
+    assert aggregated and "q1" in aggregated[0] and "q2" in aggregated[0], (
+        "the aggregated missing list is not reached; it is dead code again"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# F3(a): three empty tiers => failed, never a silent default matrix.
+# --------------------------------------------------------------------------- #
+def test_analyse_data_without_any_confusion_source_fails_without_correction():
+    """Real ``analyse_data`` on a qubit with no matrix: failed, uncorrected."""
+    analyse_data = _node_analyse_data(NODE_A, prep_analysis, "apply_confusion_acceptance")
+    injection = Injection(delta_y=0.05, delta_x=0.03, g_e=0.02, e_g=0.10, n_shots=400, seed=7)
+    dataset = make_prep_dataset(injection, qubit_name="q1")
+    qubit = _FakeQubit("q1", confusion_matrix=None)
+    node = _FakeNode({"raw": dataset.copy(deep=True)}, {"qubits": [qubit]}, _parameters())
+
+    analyse_data(node)
+
+    entry = node.results["confusion"]["q1"]
+    print("\n[F3a] recorded confusion:", entry, "outcome:", node.outcomes)
+    assert entry["tier"] == TIER_MISSING
+    for field in CONFUSION_FIELDS:
+        assert entry[field] is None, f"a value was invented for {field}: {entry[field]}"
+    assert node.outcomes == {"q1": "failed"}, (
+        f"a qubit with no confusion source was not failed: {node.outcomes}"
+    )
+    assert node.results["fit"]["q1"]["failure_reason"] == "confusion matrix unavailable"
+
+    # No substitution: the corrected expectation must be the raw one, bit for bit.
+    for branch in prep_analysis.BRANCHES:
+        np.testing.assert_array_equal(
+            node.results["summary"][f"E_corr_{branch}"].values,
+            node.results["summary"][f"E_raw_{branch}"].values,
+        )
+    warnings = [message for level, message in node.messages if level == "warning"]
+    assert any("confusion matrix missing for" in m for m in warnings), (
+        "the failure was not announced at warning level"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# F2: node B's replay must use the recorded matrix (the machine read is 0).
+# --------------------------------------------------------------------------- #
+def test_node_b_analyse_data_replay_uses_the_recorded_confusion():
+    """Node B reproduces E_corr and the outcome with zero machine reads."""
+    analyse_data = _node_analyse_data(NODE_B, analysis_analysis, "apply_acceptance")
+    injection = Injection(delta_y=0.05, delta_x=0.03, g_e=0.02, e_g=0.10, n_shots=400, seed=7)
+    dataset = make_analysis_dataset(injection, k=0.98)
+    recorded_matrix = injection.confusion()
+    moved_matrix = (0.92, 0.08, 0.18, 0.82)  # 07_iq_blobs reran after the acquisition
+
+    first_qubit = _CountingQubit("q1", _confusion_matrix(recorded_matrix[1], recorded_matrix[2]))
+    first = _FakeNode({"raw": dataset.copy(deep=True)}, {"qubits": [first_qubit]}, _analysis_parameters())
+    analyse_data(first)
+
+    print("\n[F2] first run: tier", first.results["confusion"]["q1"]["tier"],
+          "machine reads", first_qubit.resonator.reads, "outcome", first.outcomes)
+    assert first_qubit.resonator.reads == 1, "the first run must read the machine matrix once"
+    assert first.results["confusion"]["q1"]["tier"] == TIER_MACHINE
+    assert first.outcomes == {"q1": "successful"}, (
+        f"the scenario must reproduce a successful calibration, got {first.outcomes}"
+    )
+    recorded = copy.deepcopy(first.results["confusion"])
+    e_corr_first = {
+        branch: first.results["summary"][f"E_corr_{branch}"].values.copy()
+        for branch in analysis_analysis.BRANCHES
+    }
+    outcome_first = dict(first.outcomes)
+
+    replay_qubit = _CountingQubit("q1", _confusion_matrix(moved_matrix[1], moved_matrix[2]))
+    replay = _FakeNode(
+        {"raw": dataset.copy(deep=True), "confusion": copy.deepcopy(recorded)},
+        {"qubits": [replay_qubit]},
+        _analysis_parameters(load_data_id=999),
+    )
+    analyse_data(replay)
+
+    print("  replay: tier", replay.results["confusion"]["q1"]["tier"],
+          "machine reads", replay_qubit.resonator.reads, "outcome", replay.outcomes)
+    assert replay_qubit.resonator.reads == 0, (
+        "node B read the machine confusion matrix during a replay; the matrix may have moved"
+    )
+    assert replay.results["confusion"]["q1"]["tier"] == TIER_RESULTS
+    assert replay.results["confusion"]["q1"]["source"] == recorded["q1"]["source"]
+    for branch in analysis_analysis.BRANCHES:
+        np.testing.assert_array_equal(
+            replay.results["summary"][f"E_corr_{branch}"].values,
+            e_corr_first[branch],
+        )
+    assert replay.outcomes == outcome_first
+
+    # Teeth: had the replay used the moved matrix, E_corr (and the outcome) move.
+    moved_summary = analysis_analysis.process_raw_dataset(
+        dataset, _analysis_parameters(), {"q1": moved_matrix}
+    )
+    difference = float(
+        np.max(np.abs(moved_summary["E_corr_plus"].values - e_corr_first["plus"]))
+    )
+    print(f"  |E_corr_plus difference if the machine matrix were used| = {difference:.6f}")
+    assert difference > 1e-3, "the moved matrix is too close to the recorded one to matter"
+
+
+# --------------------------------------------------------------------------- #
+# F3(b): every fallback is said out loud (tier label + warning).
+# --------------------------------------------------------------------------- #
+def test_confusion_and_amplitude_fallbacks_are_not_silent():
+    """Namespace/machine confusion fallbacks name their tier; amplitude warns."""
+    analyse_data = _node_analyse_data(NODE_A, prep_analysis, "apply_confusion_acceptance")
+    injection = Injection(delta_y=0.05, delta_x=0.03, g_e=0.02, e_g=0.10, n_shots=400, seed=7)
+    dataset = make_prep_dataset(injection, qubit_name="q1")
+    matrix = injection.confusion()
+
+    # Namespace fallback (create_qua_program read it in this process).
+    from_namespace = _FakeNode(
+        {"raw": dataset.copy(deep=True)},
+        {"qubits": [_FakeQubit("q1", confusion_matrix=None)], "confusion": {"q1": matrix}},
+        _parameters(),
+    )
+    analyse_data(from_namespace)
+    print("\n[F3b] namespace tier:", from_namespace.results["confusion"]["q1"]["tier"])
+    assert from_namespace.results["confusion"]["q1"]["tier"] == TIER_NAMESPACE
+    assert any("q1=namespace" in m for _, m in from_namespace.messages), (
+        "the namespace fallback was silent"
+    )
+
+    # Machine fallback (no recorded matrix, no namespace matrix).
+    machine_qubit = _CountingQubit("q1", _confusion_matrix(matrix[1], matrix[2]))
+    from_machine = _FakeNode({"raw": dataset.copy(deep=True)}, {"qubits": [machine_qubit]}, _parameters())
+    analyse_data(from_machine)
+    print("  machine tier:", from_machine.results["confusion"]["q1"]["tier"],
+          "machine reads:", machine_qubit.resonator.reads)
+    assert from_machine.results["confusion"]["q1"]["tier"] == TIER_MACHINE
+    assert machine_qubit.resonator.reads == 1
+    assert any("q1=machine" in m for _, m in from_machine.messages), (
+        "the machine fallback was silent"
+    )
+
+    # Amplitude fallback: a replay without a recorded pre-run amplitude warns.
+    update_state = _extract_node_function(
+        NODE_A,
+        "update_state",
+        {
+            "np": np,
+            "ensure_tomography_operations": ensure_tomography_operations,
+            "resolve_amplitude_before": resolve_amplitude_before,
+        },
+    )
+    qubit = _FakeQubit("q1")
+    node = _FakeNode(
+        {"fit": {"q1": {"opt_common_factor": 0.95, "success": True, "status": "success"}}},
+        {"qubits": [qubit]},
+        _parameters(load_data_id=12345),
+    )
+    node.outcomes = {"q1": "successful"}
+    update_state(node)
+
+    warnings = [message for level, message in node.messages if level == "warning"]
+    print("  update_state warnings:", warnings)
+    assert any("falling back to the machine value" in m for m in warnings), (
+        "the amplitude machine fallback was silent"
+    )
+    assert abs(qubit.xy.operations["prep_y90"].amplitude - 0.25 * 0.95) < 1e-15
 
 
 def main():
