@@ -71,7 +71,7 @@ confusion 元素的行／列語意（與 `iq_blobs/analysis.py:170-173` 一致�
 
 17. D_X(a) = M1 − M2 = (1 + cos δ_x)·cos((π/2)(a k − 1) − δ_y)
 18. 理想：D_X(a) = 2·sin((π/2)·a·k)，a·k = 1 時等於 2
-19. 擬合：D_X(a) = S·cos((π/2)(a k − 1) − φ)，S、k、φ 三個自由參數，argmax 只當初值。σ_k 實測：兩參數版 0.40%、三參數版 1.41%（41 點 × 500 shots，本 repo 実測，見 §6）。預設三參數（去偏），報告同時印兩參數版。
+19. 擬合：D_X(a) = S·cos((π/2)(a k − 1) − φ)，S、k、φ 三個自由參數，argmax 只當初值。σ_k 實測：兩參數版 0.40%、三參數版 1.41%（41 點 × 500 shots，本 repo 實測，見 §6）。預設三參數（去偏），報告同時印兩參數版。
 20. A 殘留到 B 的偏量（兩參數版）：k_fit − 1 = −(2/π)·δ_y；δ_y = 0.05 rad → 0.9682（實測 0.9666 ± 0.0042；5000 shots 時 0.9706 ± 0.0010）
 21. 寫回：`analysis_y90.amplitude *= k`
 22. 驗收：S_raw ≤ D_X_max = 2(1 − g_e − e_g) = 4f − 2；S_raw 是**未修正尺度**的值（修正後的振幅固定在 2 附近，不能直接比上限）
@@ -152,7 +152,7 @@ QUA 端**不用** `.average()`：每個分支 `stream.buffer(len(掃描點)).sav
 - `confusion`：`{g_g, g_e, e_g, e_e, source}`；`source` 現階段一律 `unknown`（平台沒有記錄欄位是誰寫的，見 §8）。
 - `figures`：`{"expectation"}`（A）／`{"contrast"}`（B）。
 
-## 6. 驗收數字（合成資料，実跑）
+## 6. 驗收數字（合成資料，實跑）
 
 環境：`qolab-start/.venv/bin/python`（3.12.14、qm-qua 1.4.1、qualibrate 1.5.1、xarray 2026.7.0、scipy 1.18.1、pytest 9.1.1）。指令：`PYTHONPATH=qualibration_graphs/superconducting ../qolab-start/.venv/bin/python -m pytest tests/synthetic -q` → `11 passed`。
 
