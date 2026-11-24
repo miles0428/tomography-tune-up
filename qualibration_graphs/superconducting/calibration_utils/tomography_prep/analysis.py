@@ -1,0 +1,459 @@
+"""Analysis chain for ``20_tomography_prep`` (node A).
+
+Frozen physics, quoted from BLUEPRINT.md section 2 (do not re-derive here):
+
+    |psi_1> = R_y(pi/2 + delta_y)|0>                       (1)
+    |psi_2> = R_y(pi/2 + delta_y) R_x(pi + delta_x)|0>      (2)
+    L1 = <Z>_1 = -sin(delta_y)                              (3)
+    L2 = <Z>_2 = +sin(delta_y) cos(delta_x)                 (4)
+    L3 = <Y>_1 = 0                                          (5)
+    L4 = <Y>_2 = +sin(delta_x)                              (6)
+    D_Z = L1 - L2 = -sin(delta_y) (1 + cos(delta_x))        (10)
+    dD_Z/dc = -(pi/2)(1 + eps_y)(1 + cos(delta_x))          (11)
+
+The node scans ``c`` (prep amplitude factor) and takes the zero of ``D_Z``,
+which is the only target of this node. ``L4`` (hence ``delta_x``) and ``L3``
+are acceptance lines.
+
+The module never imports ``qm`` / ``quam``: the raw dataset is a plain xarray
+object, so the whole chain is testable without a chip state.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, Mapping, Tuple
+
+import numpy as np
+import xarray as xr
+
+from calibration_utils.tomography_common.expectation import (
+    ConfusionMatrixError,
+    _correct_p,
+    d_max_from_confusion,
+    readout_fidelity,
+)
+
+#: The four measured lines, in acquisition order.
+BRANCHES: Tuple[str, ...] = ("L1", "L2", "L3", "L4")
+#: Human readable role of each line.
+BRANCH_ROLES: Dict[str, str] = {
+    "L1": "<Z> of R_y(pi/2+d_y)|0>",
+    "L2": "<Z> of R_y(pi/2+d_y)R_x(pi+d_x)|0>",
+    "L3": "<Y> of R_y(pi/2+d_y)|0> (control line, identically 0)",
+    "L4": "<Y> of R_y(pi/2+d_y)R_x(pi+d_x)|0> (acceptance: sin d_x)",
+}
+
+
+@dataclass
+class PrepFitParameters:
+    """Fit results for one qubit (field names are part of the interface)."""
+
+    opt_common_factor: float = np.nan
+    opt_common_factor_err: float = np.nan
+    sum_at_opt: float = np.nan
+    sum_slope: float = np.nan
+    sum_at_opt_err: float = np.nan
+    diff_at_opt: float = np.nan
+    diff_slope: float = np.nan
+    diff_at_opt_err: float = np.nan
+    diff_chi2_red: float = np.nan
+    x180_deviation_rad: float = np.nan
+    x180_deviation_err: float = np.nan
+    control_line_at_opt: float = np.nan
+    control_line_err: float = np.nan
+    sum_raw_offset: float = np.nan
+    sum_raw_offset_mean: float = np.nan
+    sum_raw_offset_mean_err: float = np.nan
+    sum_raw_offset_expected: float = np.nan
+    readout_fidelity: float = np.nan
+    confusion_contrast: float = np.nan
+    d_max: float = np.nan
+    n_shots: int = 0
+    amplitude_before: float = np.nan
+    amplitude_after: float = np.nan
+    status: str = "failed"
+    success: bool = False
+    failure_reason: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# raw -> summary
+# --------------------------------------------------------------------------- #
+def _rename_qubit_stacked(ds: xr.Dataset) -> xr.Dataset:
+    """Undo the ``X_<index>`` / ``X_`` names produced by ``XarrayDataFetcher``.
+
+    ``XarrayDataFetcher`` stacks per-qubit result handles along a ``qubit``
+    dimension and leaves a trailing underscore on the grouped name. Renaming it
+    away keeps the analysis independent of the fetch details.
+
+    Args:
+        ds: Raw dataset as returned by the data fetcher.
+
+    Returns:
+        xr.Dataset: Dataset with canonical variable names.
+    """
+    renames = {name: name[:-1] for name in ds.data_vars if name.endswith("_")}
+    if renames:
+        ds = ds.rename(renames)
+    return ds
+
+
+def _expectations(
+    ds: xr.Dataset, confusion: Mapping[str, Tuple[float, float, float, float]]
+) -> xr.Dataset:
+    """Add per-branch ``p1``, ``E_raw`` and ``E_corr`` to the summary dataset.
+
+    Args:
+        ds: Dataset with ``stateL1..stateL4`` (dims ``qubit``, ``shot``,
+            ``common_factor``).
+        confusion: Mapping qubit name -> ``(g_g, g_e, e_g, e_e)``. Missing
+            entries fall back to an ideal readout and are flagged by the caller.
+
+    Returns:
+        xr.Dataset: The summary dataset with extra data variables.
+    """
+    out = ds.drop_vars([f"state{b}" for b in BRANCHES if f"state{b}" in ds], errors="ignore")
+    qubits = [str(q) for q in ds.qubit.values]
+    n_shots = int(ds.sizes.get("shot", 0))
+    for branch in BRANCHES:
+        state = ds[f"state{branch}"]
+        p1 = state.mean("shot") if "shot" in state.dims else state
+        p1.name = f"p1_{branch}"
+        out[f"p1_{branch}"] = p1
+        out[f"E_raw_{branch}"] = 1.0 - 2.0 * p1
+        corrected = []
+        for q in qubits:
+            p = np.asarray(p1.sel(qubit=q).values, dtype=float)
+            if q in confusion and confusion[q] is not None:
+                g_g, g_e, e_g, e_e = confusion[q]
+                corrected.append(1.0 - 2.0 * _correct_p(p, g_g, g_e, e_g, e_e))
+            else:
+                corrected.append(1.0 - 2.0 * p)
+        other_dims = [dim for dim in p1.dims if dim != "qubit"]
+        coords = {"qubit": ds.qubit.values}
+        for dim in other_dims:
+            coords[dim] = p1[dim].values
+        out[f"E_corr_{branch}"] = xr.DataArray(
+            np.stack(corrected), dims=("qubit", *other_dims), coords=coords
+        )
+    out["n_shots"] = xr.DataArray(n_shots)
+    return out
+
+
+def process_raw_dataset(
+    ds_raw: xr.Dataset,
+    params: Any,
+    confusion: Mapping[str, Tuple[float, float, float, float]],
+) -> xr.Dataset:
+    """Reduce per-shot shots to per-point expectation values.
+
+    Args:
+        ds_raw: Dataset with dims ``qubit``, ``shot``, ``common_factor`` and
+            data variables ``stateL1`` .. ``stateL4`` (0/1 per shot).
+        params: Any object exposing ``use_confusion_correction``.
+        confusion: Mapping qubit name -> ``(g_g, g_e, e_g, e_e)``.
+
+    Returns:
+        xr.Dataset: Summary with dims ``qubit``, ``common_factor`` and the
+        variables ``p1_<branch>``, ``E_raw_<branch>``, ``E_corr_<branch>``,
+        ``S_Z_raw``, ``S_Z_corr``, ``D_Z_raw``, ``D_Z_corr``, ``n_shots``.
+
+    Raises:
+        KeyError: If a required ``stateL*`` variable is missing.
+    """
+    ds = _rename_qubit_stacked(ds_raw)
+    missing = [f"state{b}" for b in BRANCHES if f"state{b}" not in ds]
+    if missing:
+        raise KeyError(f"raw dataset is missing {missing}; got {sorted(ds.data_vars)}")
+    summary = _expectations(ds, confusion if params.use_confusion_correction else {})
+
+    for suffix, key in (("raw", "E_raw"), ("corr", "E_corr")):
+        summary[f"S_Z_{suffix}"] = summary[f"{key}_L1"] + summary[f"{key}_L2"]
+        summary[f"D_Z_{suffix}"] = summary[f"{key}_L1"] - summary[f"{key}_L2"]
+    summary.attrs["correction_applied"] = bool(params.use_confusion_correction)
+    summary.attrs["branch_roles"] = BRANCH_ROLES
+    return summary
+
+
+# --------------------------------------------------------------------------- #
+# summary -> fit
+# --------------------------------------------------------------------------- #
+def _weighted_linear_fit(
+    x: np.ndarray, y: np.ndarray, sigma: np.ndarray
+) -> Tuple[float, float, np.ndarray, float, float]:
+    """Weighted least squares ``y = b0 + b1 (x - x_center)`` at ``x_center = mean(x)``.
+
+    Centering is not cosmetic: with ``x`` around 1 the intercept and the slope are
+    almost perfectly anti-correlated, and the un-centred covariance gives a
+    numerically meaningless zero-crossing error. In the centred basis the two
+    parameters are orthogonal, so both the zero and its variance are stable.
+
+    Args:
+        x: Abscissa.
+        y: Ordinate.
+        sigma: Standard deviation of each ``y``.
+
+    Returns:
+        Tuple[float, float, np.ndarray, float, float]: ``(b0, b1, covariance(2x2),
+        chi2, x_center)`` with ``b0`` the value of the line at ``x_center``.
+    """
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    x_center = float(np.mean(x))
+    shifted = x - x_center
+    w = 1.0 / np.asarray(sigma, dtype=float) ** 2
+    design = np.vstack([np.ones_like(shifted), shifted]).T
+    cov = np.linalg.inv(design.T @ (design * w[:, None]))
+    beta = cov @ (design.T @ (w * y))
+    resid = y - design @ beta
+    chi2 = float(np.sum(w * resid**2))
+    return float(beta[0]), float(beta[1]), cov, chi2, x_center
+
+
+def _value_at(
+    x0: float, b0: float, b1: float, cov: np.ndarray, x_center: float
+) -> Tuple[float, float]:
+    """Return the fitted value at ``x0`` and its standard error.
+
+    Args:
+        x0: Abscissa where the line is evaluated.
+        b0: Value of the line at ``x_center``.
+        b1: Slope.
+        cov: 2x2 covariance of ``(b0, b1)`` in the centred basis.
+        x_center: Center used by :func:`_weighted_linear_fit`.
+
+    Returns:
+        Tuple[float, float]: ``(y(x0), sigma_y(x0))``.
+    """
+    design = np.array([1.0, x0 - x_center])
+    value = float(b0 + b1 * (x0 - x_center))
+    var = float(design @ cov @ design)
+    return value, float(np.sqrt(max(var, 0.0)))
+
+
+def _zero_crossing(
+    b0: float, b1: float, cov: np.ndarray, x_center: float
+) -> Tuple[float, float]:
+    """Return the zero of a weighted line and its standard error.
+
+    Args:
+        b0: Value of the line at ``x_center``.
+        b1: Slope.
+        cov: 2x2 covariance of ``(b0, b1)`` in the centred basis (C01 ~ 0).
+        x_center: Center used by :func:`_weighted_linear_fit`.
+
+    Returns:
+        Tuple[float, float]: ``(x_zero, sigma_x_zero)``; ``sigma`` is NaN when
+        the slope is numerically zero.
+    """
+    if abs(b1) < 1e-12:
+        return float("nan"), float("nan")
+    x0 = x_center - b0 / b1
+    var = cov[0, 0] / b1**2 + b0**2 * cov[1, 1] / b1**4
+    return float(x0), float(np.sqrt(max(var, 0.0)))
+
+
+def _sigma_of_difference(p_a: np.ndarray, p_b: np.ndarray, n_shots: int) -> np.ndarray:
+    """Binomial sigma of ``E_a - E_b`` for two independent shot sets.
+
+    Args:
+        p_a: ``P(read e)`` of the first line.
+        p_b: ``P(read e)`` of the second line.
+        n_shots: Shots per point per line.
+
+    Returns:
+        np.ndarray: ``sqrt(sigma_a^2 + sigma_b^2)`` with ``sigma = 2 sqrt(p(1-p)/N)``.
+    """
+
+    def sigma(p):
+        p = np.clip(np.asarray(p, dtype=float), 0.0, 1.0)
+        return 2.0 * np.sqrt(np.clip(p * (1.0 - p), 0.0, None) / max(n_shots, 1))
+
+    return np.sqrt(sigma(p_a) ** 2 + sigma(p_b) ** 2)
+
+
+def fit_raw_data(
+    ds_summary: xr.Dataset, params: Any
+) -> Tuple[xr.Dataset, Dict[str, PrepFitParameters]]:
+    """Fit ``D_Z(c)`` and report the acceptance lines at ``c*``.
+
+    Args:
+        ds_summary: Output of :func:`process_raw_dataset`.
+        params: Any object exposing ``min_abs_slope``, ``max_abs_slope``,
+            ``max_abs_sum_at_opt``, ``success_tolerance_in_common_factor``,
+            ``max_abs_x180_deviation`` and ``max_abs_control_line``.
+
+    Returns:
+        Tuple[xr.Dataset, Dict[str, PrepFitParameters]]: The input dataset
+        annotated with the fitted curves, and one ``PrepFitParameters`` per
+        qubit keyed by qubit name.
+    """
+    factors = np.asarray(ds_summary.common_factor.values, dtype=float)
+    n_shots = int(ds_summary.n_shots.values)
+    key = "corr" if bool(ds_summary.attrs.get("correction_applied", True)) else "raw"
+    fitted: Dict[str, PrepFitParameters] = {}
+    curves: Dict[str, np.ndarray] = {}
+
+    for qubit in [str(q) for q in ds_summary.qubit.values]:
+        sub = ds_summary.sel(qubit=qubit)
+        result = PrepFitParameters(n_shots=n_shots)
+
+        d_z = np.asarray(sub[f"D_Z_{key}"].values, dtype=float)
+        s_z = np.asarray(sub[f"S_Z_{key}"].values, dtype=float)
+        l3 = np.asarray(sub[f"E_{key}_L3"].values, dtype=float)
+        l4 = np.asarray(sub[f"E_{key}_L4"].values, dtype=float)
+        p1, p2 = sub["p1_L1"].values, sub["p1_L2"].values
+
+        sigma_d = _sigma_of_difference(p1, p2, n_shots)
+        b0, b1, cov, chi2, x_center = _weighted_linear_fit(factors, d_z, sigma_d)
+        c_star, c_err = _zero_crossing(b0, b1, cov, x_center)
+        result.diff_slope = b1
+        result.diff_at_opt, result.diff_at_opt_err = _value_at(c_star, b0, b1, cov, x_center)
+        result.diff_chi2_red = chi2 / max(len(factors) - 2, 1)
+        result.opt_common_factor = c_star
+        result.opt_common_factor_err = c_err
+
+        # S_Z (acceptance: must vanish at c*; raw sum carries the readout offset)
+        s0, s1, s_cov, _, s_center = _weighted_linear_fit(factors, s_z, sigma_d)
+        result.sum_slope = s1
+        result.sum_at_opt, result.sum_at_opt_err = _value_at(c_star, s0, s1, s_cov, s_center)
+
+        # L4 -> delta_x (acceptance only), L3 -> control line
+        l4_fit = _weighted_linear_fit(factors, l4, np.full_like(l4, 2.0 / np.sqrt(n_shots)))
+        l3_fit = _weighted_linear_fit(factors, l3, np.full_like(l3, 2.0 / np.sqrt(n_shots)))
+        l4_opt, sigma_l4_at_opt = _value_at(c_star, *l4_fit[:3], l4_fit[4])
+        result.control_line_at_opt, result.control_line_err = _value_at(
+            c_star, *l3_fit[:3], l3_fit[4]
+        )
+        result.x180_deviation_rad = float(np.arcsin(np.clip(l4_opt, -1.0, 1.0)))
+        result.x180_deviation_err = float(
+            sigma_l4_at_opt / np.sqrt(max(1.0 - l4_opt**2, 1e-6))
+        )
+
+        # S_Z raw offset (additive readout imprint, formula (15))
+        raw_sum = np.asarray(sub["S_Z_raw"].values, dtype=float)
+        result.sum_raw_offset = float(raw_sum[np.argmin(np.abs(factors - c_star))])
+        result.sum_raw_offset_mean = float(np.mean(raw_sum))
+        result.sum_raw_offset_mean_err = float(
+            np.sqrt(np.mean(sigma_d**2)) / np.sqrt(len(factors))
+        )
+
+        curves[qubit] = b0 + b1 * (factors - x_center)
+        fitted[qubit] = result
+
+    ds_fit = ds_summary.copy()
+    qubit_names = [str(q) for q in ds_summary.qubit.values]
+    ds_fit["D_Z_fit"] = xr.DataArray(
+        np.stack([curves[q] for q in qubit_names]),
+        dims=("qubit", "common_factor"),
+        coords={"qubit": qubit_names, "common_factor": factors},
+    )
+    return ds_fit, fitted
+
+
+def apply_confusion_acceptance(
+    fit_results: Mapping[str, PrepFitParameters],
+    confusion: Mapping[str, Tuple[float, float, float, float]],
+    params: Any,
+) -> None:
+    """Fill the readout-related fields and decide success for every qubit.
+
+    Args:
+        fit_results: Mapping qubit name -> :class:`PrepFitParameters` (mutated).
+        confusion: Mapping qubit name -> ``(g_g, g_e, e_g, e_e)``.
+        params: Any object exposing the tolerances listed in
+            :func:`fit_raw_data`.
+
+    Returns:
+        None
+    """
+    for qubit, result in fit_results.items():
+        entries = confusion.get(qubit)
+        if entries is None:
+            result.status = "failed"
+            result.success = False
+            result.failure_reason = "confusion matrix unavailable"
+            continue
+        g_g, g_e, e_g, e_e = entries
+        result.readout_fidelity = readout_fidelity(g_g, e_e)
+        result.confusion_contrast = float(e_e - e_g)
+        result.d_max = d_max_from_confusion(g_g, g_e, e_g, e_e)
+        result.sum_raw_offset_expected = 2.0 * (e_g - g_e)
+
+        reasons = []
+        if not np.isfinite(result.opt_common_factor):
+            reasons.append("D_Z fit has no zero crossing")
+        else:
+            if abs(result.opt_common_factor - 1.0) > params.success_tolerance_in_common_factor:
+                reasons.append(
+                    f"|c*-1| = {abs(result.opt_common_factor - 1.0):.4f} exceeds "
+                    f"{params.success_tolerance_in_common_factor:.4f}"
+                )
+            if abs(result.diff_slope) < params.min_abs_slope or abs(result.diff_slope) > params.max_abs_slope:
+                reasons.append(
+                    f"|dD_Z/dc| = {abs(result.diff_slope):.3f} outside "
+                    f"[{params.min_abs_slope:.3f}, {params.max_abs_slope:.3f}]"
+                )
+            if abs(result.sum_at_opt) > params.max_abs_sum_at_opt:
+                reasons.append(
+                    f"|S_Z(c*)| = {abs(result.sum_at_opt):.4f} exceeds "
+                    f"{params.max_abs_sum_at_opt:.4f}"
+                )
+        result.success = not reasons
+        result.failure_reason = "; ".join(reasons)
+
+        warnings = []
+        if abs(result.x180_deviation_rad) > params.max_abs_x180_deviation:
+            warnings.append(
+                f"|delta_x| = {abs(result.x180_deviation_rad):.4f} rad exceeds "
+                f"{params.max_abs_x180_deviation:.4f}"
+            )
+        if abs(result.control_line_at_opt) > params.max_abs_control_line:
+            warnings.append(
+                f"|L3| = {abs(result.control_line_at_opt):.4f} exceeds "
+                f"{params.max_abs_control_line:.4f}"
+            )
+        if result.success and warnings:
+            result.status = "prerequisite_warning"
+        elif result.success:
+            result.status = "success"
+        else:
+            result.status = "failed"
+
+
+def log_fitted_results(fit_results: Mapping[str, Any], log_callable) -> None:
+    """Log one line per qubit with the calibrated factor and acceptance values.
+
+    Args:
+        fit_results: Mapping qubit name -> dict or dataclass-like result.
+        log_callable: Callable accepting a string (e.g. ``node.log``).
+
+    Returns:
+        None
+    """
+    for qubit, result in fit_results.items():
+        get = result.get if isinstance(result, dict) else lambda k, d=None: getattr(result, k, d)
+        log_callable(
+            f"[{qubit}] c* = {get('opt_common_factor'):.5f} "
+            f"+/- {get('opt_common_factor_err'):.5f}, "
+            f"dD_Z/dc = {get('diff_slope'):.3f}, "
+            f"S_Z(c*) = {get('sum_at_opt'):+.4f}, "
+            f"delta_x = {get('x180_deviation_rad'):+.4f} rad, "
+            f"L3(c*) = {get('control_line_at_opt'):+.4f}, "
+            f"f = {get('readout_fidelity'):.3f}, status = {get('status')}"
+        )
+        if get("failure_reason"):
+            log_callable(f"[{qubit}] failure reason: {get('failure_reason')}")
+
+
+__all__ = [
+    "BRANCHES",
+    "BRANCH_ROLES",
+    "ConfusionMatrixError",
+    "PrepFitParameters",
+    "apply_confusion_acceptance",
+    "fit_raw_data",
+    "log_fitted_results",
+    "process_raw_dataset",
+]
