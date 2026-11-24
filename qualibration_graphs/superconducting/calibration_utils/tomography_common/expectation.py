@@ -147,7 +147,7 @@ def expectation(state_da, g_e: float, e_g: float, corrected: bool) -> float:
         g_e: False-positive rate ``P(read e | prepared g)``.
         e_g: False-negative rate ``P(read g | prepared e)``.
         corrected: If True apply the confusion correction
-            ``E = 1 - 2 (p - e_g) / (e_e - e_g)``.
+            ``E = 1 - 2 (p - g_e) / (e_e - g_e)``.
 
     Returns:
         float: The expectation value in [-1, 1].
@@ -183,7 +183,7 @@ def _correct_p(p, g_g: float, g_e: float, e_g: float, e_e: float):
         e_e: True-positive rate.
 
     Returns:
-        float | numpy.ndarray: ``(p - e_g) / (e_e - e_g)``.
+        float | numpy.ndarray: ``(p - g_e) / (e_e - g_e)``.
 
     Raises:
         ConfusionMatrixError: If ``e_e - e_g`` is numerically zero.

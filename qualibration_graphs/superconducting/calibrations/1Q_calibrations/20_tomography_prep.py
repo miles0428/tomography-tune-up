@@ -26,6 +26,7 @@ from calibration_utils.tomography_prep import (
     log_fitted_results,
     plot_expectation_maps,
     process_raw_dataset,
+    stream_tag,
 )
 from qualibration_libs.parameters import get_qubits
 from qualibration_libs.runtime import simulate_and_plot
@@ -71,6 +72,35 @@ node = QualibrationNode[Parameters, Quam](
 )
 
 
+def _read_confusion(qubits, min_contrast: float, log_callable):
+    """Read the readout confusion matrix of every qubit.
+
+    The matrix is read from the machine state and never from a default, so the
+    same helper serves both the acquisition path (``create_qua_program``) and the
+    ``load_data_id`` replay path, where ``create_qua_program`` never ran.
+
+    Args:
+        qubits: Iterable of QUAM qubits.
+        min_contrast (float): Minimum invertible contrast passed to
+            :func:`confusion_elements`.
+        log_callable: Callable accepting ``(message, level=...)``.
+
+    Returns:
+        tuple[dict, dict]: ``(confusion, notes)`` mapping qubit name to
+        ``(g_g, g_e, e_g, e_e)`` or ``None``, and to a provenance string.
+    """
+    confusion, notes = {}, {}
+    for q in qubits:
+        try:
+            confusion[q.name] = confusion_elements(q, min_contrast=min_contrast)
+            notes[q.name] = "read from qubit.resonator.confusion_matrix (writer: unknown)"
+        except ConfusionMatrixError as exc:
+            confusion[q.name] = None
+            notes[q.name] = f"unavailable: {exc}"
+            log_callable(f"[{q.name}] confusion matrix unusable: {exc}", level="warning")
+    return confusion, notes
+
+
 # %% {Custom_param}
 @node.run_action(skip_if=node.modes.external)
 def custom_param(node: QualibrationNode[Parameters, Quam]):
@@ -100,24 +130,15 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
     )
     assert factors.min() <= 1.0 <= factors.max(), "c = 1 must be inside the sweep"
     # The two operations this node owns; created on first use, never overwritten.
-    operation_names = {q.name: ensure_tomography_operations(q) for q in qubits}
-    node.namespace["operation_names"] = operation_names
-    node.namespace["amplitude_before"] = {
-        q.name: float(q.xy.operations[operation_names[q.name]["prep"]].amplitude) for q in qubits
-    }
+    # Nothing is cached in the namespace: update_state re-derives the operation
+    # from the qubit so that a load_data_id replay works without this action.
+    for q in qubits:
+        ensure_tomography_operations(q)
 
     # Read the readout confusion matrix once, with an explicit failure per qubit.
-    confusion, confusion_note = {}, {}
-    for q in qubits:
-        try:
-            confusion[q.name] = confusion_elements(
-                q, min_contrast=node.parameters.min_confusion_contrast
-            )
-            confusion_note[q.name] = "read from qubit.resonator.confusion_matrix (writer: unknown)"
-        except ConfusionMatrixError as exc:
-            confusion[q.name] = None
-            confusion_note[q.name] = f"unavailable: {exc}"
-            node.log(f"[{q.name}] confusion matrix unusable: {exc}", level="warning")
+    confusion, confusion_note = _read_confusion(
+        qubits, node.parameters.min_confusion_contrast, node.log
+    )
     node.namespace["confusion"] = confusion
     node.namespace["confusion_note"] = confusion_note
 
@@ -219,12 +240,20 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
             n_st.save("n")
             for i in range(num_qubits):
                 for branch in BRANCHES:
+                    # buffer(len(factors)) -> one array per shot; save_all keeps every shot.
+                    # The tag is built by stream_tag(): its base must be letters/underscores
+                    # only, otherwise XarrayDataFetcher does not stack it along `qubit`.
                     if use_state_discrimination:
-                        # buffer(len(factors)) -> one array per shot; save_all keeps every shot
-                        state_st[branch][i].buffer(len(factors)).save_all(f"state{branch}_{i + 1}")
+                        state_st[branch][i].buffer(len(factors)).save_all(
+                            stream_tag("state", branch, i + 1)
+                        )
                     else:
-                        I_st[branch][i].buffer(len(factors)).save_all(f"I_{branch}_{i + 1}")
-                        Q_st[branch][i].buffer(len(factors)).save_all(f"Q_{branch}_{i + 1}")
+                        I_st[branch][i].buffer(len(factors)).save_all(
+                            stream_tag("I", branch, i + 1)
+                        )
+                        Q_st[branch][i].buffer(len(factors)).save_all(
+                            stream_tag("Q", branch, i + 1)
+                        )
 
 
 # %% {Simulate}
@@ -270,7 +299,17 @@ def load_data(node: QualibrationNode[Parameters, Quam]):
 @node.run_action(skip_if=node.parameters.simulate)
 def analyse_data(node: QualibrationNode[Parameters, Quam]):
     """Reduce the per-shot data to expectations, fit D_Z and store every result level."""
-    confusion = node.namespace.get("confusion", {})
+    confusion = node.namespace.get("confusion")
+    confusion_note = node.namespace.get("confusion_note")
+    if confusion is None:
+        # load_data_id replay: create_qua_program never ran, so re-read the matrix
+        # from the machine state instead of indexing a namespace key that does not exist.
+        confusion, confusion_note = _read_confusion(
+            node.namespace["qubits"], node.parameters.min_confusion_contrast, node.log
+        )
+        node.namespace["confusion"] = confusion
+        node.namespace["confusion_note"] = confusion_note
+        node.log("confusion matrix re-read from the machine state (replay path)")
     node.results["summary"] = process_raw_dataset(node.results["raw"], node.parameters, confusion)
     ds_fit, fit_results = fit_raw_data(node.results["summary"], node.parameters)
     apply_confusion_acceptance(fit_results, confusion, node.parameters)
@@ -283,7 +322,7 @@ def analyse_data(node: QualibrationNode[Parameters, Quam]):
             "g_e": (confusion[name][1] if confusion.get(name) else None),
             "e_g": (confusion[name][2] if confusion.get(name) else None),
             "e_e": (confusion[name][3] if confusion.get(name) else None),
-            "source": node.namespace.get("confusion_note", {}).get(name, "unknown"),
+            "source": (confusion_note or {}).get(name, "unknown"),
         }
         for name in node.results["fit"]
     }
@@ -316,13 +355,16 @@ def update_state(node: QualibrationNode[Parameters, Quam]):
     with node.record_state_updates():
         for qubit in node.namespace["qubits"]:
             result = node.results["fit"][qubit.name]
-            result["amplitude_before"] = node.namespace["amplitude_before"][qubit.name]
-            if node.outcomes.get(qubit.name) == "failed":
-                result["amplitude_after"] = result["amplitude_before"]
-                continue
-            names = node.namespace["operation_names"][qubit.name]
+            # Only node.results and the machine state are read here: the
+            # amplitude_before / operation_names namespace keys exist only after
+            # create_qua_program, so indexing them broke every load_data_id replay.
+            names = ensure_tomography_operations(qubit)
             operation = qubit.xy.operations[names["prep"]]
             amplitude_before = float(operation.amplitude)
+            result["amplitude_before"] = amplitude_before
+            if node.outcomes.get(qubit.name) == "failed":
+                result["amplitude_after"] = amplitude_before
+                continue
             operation.amplitude = amplitude_before * float(result["opt_common_factor"])
             result["amplitude_after"] = float(operation.amplitude)
             node.log(

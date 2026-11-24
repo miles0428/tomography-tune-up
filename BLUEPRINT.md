@@ -138,11 +138,13 @@ QUA 端**不用** `.average()`：每個分支 `stream.buffer(len(掃描點)).sav
 
 `XarrayDataFetcher` 的 sweep_axes 因此含 `shot` 維：
 
-| 節點 | data_vars | dims | 大小（預設） |
-|---|---|---|---|
-| A | `stateL1`, `stateL2`, `stateL3`, `stateL4` | (qubit, shot, common_factor) | (1, 500, 41) each |
-| B | `state_plus`, `state_minus` | (qubit, shot, amplitude_factor) | (1, 500, 41) each |
-| A/B 非 discriminating 分支 | `I_L1..L4`／`Q_L1..L4`、`I_plus/minus` | 同上 | 同上 |
+| 節點 | stream tag（QUA 端） | analysis 端 data_vars | dims | 大小（預設） |
+|---|---|---|---|---|
+| A | `state_Zplus_1`、`state_Zminus_1`、`state_Yplus_1`、`state_Yminus_1` | `stateL1`, `stateL2`, `stateL3`, `stateL4` | (qubit, shot, common_factor) | (1, 500, 41) each |
+| B | `state_plus_1`、`state_minus_1` | `state_plus`, `state_minus` | (qubit, shot, amplitude_factor) | (1, 500, 41) each |
+| A/B 非 discriminating 分支 | `I_<tag>_1`／`Q_<tag>_1` | `I_Zplus`、`Q_Zplus` … | 同上 | 同上 |
+
+**stream tag 的硬限制（R-1）**：`XarrayDataFetcher` 的分組正則是 `([a-zA-Z_]+?(?:_(c|t)+)?)(\d+)$`（`fetcher.py:304`，字面值寫在 `_update_qubit_data_arrays` 內）。base 段只吃字母與底線，結尾的數字只能是 qubit 索引；因此 tag 不可寫成 `stateL1_1`（base 含數字，整條正則不匹配 → 變數保留原名、不帶 `qubit` 維、`process_raw_dataset` 必 `KeyError`）。節點 A 的 tag 由 `tomography_prep.analysis.stream_tag()` 產生，分支代號是 `Zplus/Zminus/Yplus/Yminus`（純字母，且刻意避開節點 B 的 `plus/minus`）；analysis 端在 `process_raw_dataset` 內一次改名為 `stateL1..L4`，因此 `results["summary"]` 的鍵名不變。
 
 `node.results` 的五個鍵（兩顆節點相同結構）：
 
@@ -154,7 +156,7 @@ QUA 端**不用** `.average()`：每個分支 `stream.buffer(len(掃描點)).sav
 
 ## 6. 驗收數字（合成資料，實跑）
 
-環境：`qolab-start/.venv/bin/python`（3.12.14、qm-qua 1.4.1、qualibrate 1.5.1、xarray 2026.7.0、scipy 1.18.1、pytest 9.1.1）。指令：`PYTHONPATH=qualibration_graphs/superconducting ../qolab-start/.venv/bin/python -m pytest tests/synthetic -q` → `11 passed`。
+環境：`qolab-start/.venv/bin/python`（3.12.14、qm-qua 1.4.1、qualibrate 1.5.1、xarray 2026.7.0、scipy 1.18.1、pytest 9.1.1）。指令：`PYTHONPATH=qualibration_graphs/superconducting ../qolab-start/.venv/bin/python -m pytest tests/synthetic -q` → `13 passed`（原 11 支合成測試＋2 支回歸測試，見 §10）。
 
 | 項目 | 注入 | 回收 |
 |---|---|---|
@@ -187,7 +189,7 @@ QUA 端**不用** `.average()`：每個分支 `stream.buffer(len(掃描點)).sav
 
 1. `DragCosinePulse` 的欄位名與必填項：已用 venv 實例化驗過（`length, amplitude, alpha, anharmonicity, axis_angle` 必填、`detuning` 預設 0），幂等性也用 stub qubit 測過；但「新 operation 經 `record_state_updates()` 之後真的落進 `state.json`、重載後 axis_angle/amplitude 原樣回來」未驗。
 2. `buffer(N).save_all(tag)` 在 QOP 上是否真的回傳 (n_shots, N) 的 2D 陣列（文件語意如此，repo 內無先例；最接近的是 `07_iq_blobs.py:146-149` 的 `buffer(n_runs).save`）。
-3. `XarrayDataFetcher` 對「額外 shot 維」的行為：本實作把 `shot` 放進 sweep_axes，靠 `qubit` 軸的 stacking 路徑（`fetcher.py:225-233`）分組，並在 analysis 端剝掉結尾底線；多 qubit 與單 qubit 兩條路徑都只在紙上推過。
+3. `XarrayDataFetcher` 對「額外 shot 維」的行為：**分組與維度已於本機以假 job 驗過**（`tests/synthetic/test_regressions.py` 直接把四條分支的 tag 餵進真 fetcher，斷言 `qubit` 維與 `process_raw_dataset` 可消費）；剩下的未驗項只有第 2 條的 `save_all` 回傳形狀本身。
 4. `qubit.xy.play(op, amplitude_scale=a)` 對新建 operation 是否接受（先例是 `04b_power_rabi.py:127`，但那是既有 gate）。
 5. `confusion` 的來源節點無法自動判定（`07_iq_blobs.py:259-260` 與 `08b_readout_power_optimization.py:237` 寫同一欄位），`source` 一律 `unknown`。
 6. 節點檔以**腳本方式執行**時框架會立刻跑 action 鏈（本次 smoke test 實見 `Running action custom_param`），所以在 repo root 直接 exec 會踩 skill 的陷阱 2（`_default` 錯誤）。「import 不載入 QUA」只對靜態編譯成立：`Quam.load()` 只出現在 `custom_param` 與 `create_qua_program` 兩個函式體內。
@@ -195,6 +197,16 @@ QUA 端**不用** `.average()`：每個分支 `stream.buffer(len(掃描點)).sav
 ## 9. 檔案佈局與部署（不變）
 
 repo 內路徑前綴 `qualibration_graphs/superconducting/` 直接對到 `qolab-start/qualibration_graphs/superconducting/`；部署用同相對路徑的 symlink（`scripts/install_into_qolab_start.py --check/--apply`，本單未實作）。`calibration_utils` 在兩邊都沒有 `__init__.py`，因此 namespace package 會自然合併，`PYTHONPATH` 同時指向兩邊即可 import 到本 repo 的模組。
+
+## 10. 審查修正紀錄（PHY763-FIX-01，2026-11-23）
+
+三條必修來自 `.task_state/reviewer_phy763-nodes_20261123.md`；本節只記錄「改了什麼、用什麼擋住復發」，物理判準（§2 的 L1..L4、D_Z、S_Z、c*、k）一字未動。
+
+| # | 原缺陷 | 修正 | 擋住復發的測試 |
+|---|---|---|---|
+| R-1 | 節點 A 的 tag `stateL1_1`／`I_L1_1` 不被 fetcher 分組（base 含數字） | tag 改由 `stream_tag()` 產生（`state_Zplus_1` 等），analysis 端在 `process_raw_dataset` 內改名回 `stateL1..L4` | `test_stream_tags_are_grouped_by_the_real_fetcher`：正則直接從 `fetcher.py` 原始碼取出，12 條 tag 全匹配＋legacy tag 必須 NO MATCH＋stacking 後含 `qubit` 維＋`process_raw_dataset` 可消費 |
+| R-2 | `update_state` 索引只在 `create_qua_program` 才有的 namespace key | 改為 `ensure_tomography_operations(qubit)` ＋機器當前 amplitude；`confusion`／`confusion_note` 在 `analyse_data` 缺鍵時從機器 state 重讀 | 無自動化（需 Qualibrate 節點物件）；以抽取真實 `update_state` 原始碼＋replay 形狀 namespace 的 harness 實跑驗過 |
+| R-3 | `expectation.py` docstring 寫 `(p − e_g)/(e_e − e_g)`，程式是 `(p − g_e)/(e_e − g_e)` | docstring 兩處改成程式版（分子 `g_e`） | `test_confusion_correction_uses_the_false_positive_numerator`：非對稱 confusion 解析值 1e-12 級比對＋錯版距離 0.1818＋docstring 字面斷言 |
 
 ## 附錄 A：qolab-start 事實（行號）
 

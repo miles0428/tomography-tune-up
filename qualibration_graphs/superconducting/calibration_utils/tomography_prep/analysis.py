@@ -43,6 +43,37 @@ BRANCH_ROLES: Dict[str, str] = {
     "L3": "<Y> of R_y(pi/2+d_y)|0> (control line, identically 0)",
     "L4": "<Y> of R_y(pi/2+d_y)R_x(pi+d_x)|0> (acceptance: sin d_x)",
 }
+#: Letters-only stream-token per branch. ``XarrayDataFetcher`` groups result
+#: handles with ``([a-zA-Z_]+?(?:_(c|t)+)?)(\\d+)$`` (fetcher.py, the regex is a
+#: literal inside ``_update_qubit_data_arrays``), i.e. the base segment may hold
+#: letters and underscores only and the digits are the trailing qubit index.
+#: A token containing a digit (``L1``) makes every key unmatched, so the fetched
+#: variables keep their raw names, lose the ``qubit`` dimension and
+#: :func:`process_raw_dataset` raises ``KeyError``. The tokens also avoid the
+#: ``plus``/``minus`` words used by node B so that the two nodes can never share
+#: a grouped base.
+BRANCH_STREAM_TAGS: Dict[str, str] = {
+    "L1": "Zplus",
+    "L2": "Zminus",
+    "L3": "Yplus",
+    "L4": "Yminus",
+}
+
+
+def stream_tag(prefix: str, branch: str, qubit_index: int) -> str:
+    """Return the QUA stream tag of one line of one qubit.
+
+    Args:
+        prefix (str): ``state``, ``I`` or ``Q``.
+        branch (str): One of :data:`BRANCHES`.
+        qubit_index (int): One-based qubit position in the batch.
+
+    Returns:
+        str: A tag of the form ``state_Zplus_1``, whose base segment
+        (``state_Zplus_``) is letters and underscores only, so that
+        ``XarrayDataFetcher`` stacks it along the ``qubit`` dimension.
+    """
+    return f"{prefix}_{BRANCH_STREAM_TAGS[branch]}_{qubit_index}"
 
 
 @dataclass
@@ -99,6 +130,32 @@ def _rename_qubit_stacked(ds: xr.Dataset) -> xr.Dataset:
     return ds
 
 
+def _canonical_branch_names(ds: xr.Dataset) -> xr.Dataset:
+    """Map the fetched ``state_<token>`` variables onto ``stateL1`` .. ``stateL4``.
+
+    The QUA stream tags carry the letters-only token (:data:`BRANCH_STREAM_TAGS`)
+    because the fetcher grouping regex rejects digits in the base segment. The
+    analysis keys stay the internal line names ``L1`` .. ``L4``, so the rename
+    happens once, here, instead of being spread over the fit code.
+
+    Args:
+        ds: Dataset from ``XarrayDataFetcher`` with the trailing underscore of
+            the grouped names already removed.
+
+    Returns:
+        xr.Dataset: Dataset whose branch variables use the internal line names.
+    """
+    renames = {}
+    for branch, token in BRANCH_STREAM_TAGS.items():
+        fetched = f"state_{token}"
+        canonical = f"state{branch}"
+        if fetched in ds.data_vars and canonical not in ds.data_vars:
+            renames[fetched] = canonical
+    if renames:
+        ds = ds.rename(renames)
+    return ds
+
+
 def _expectations(
     ds: xr.Dataset, confusion: Mapping[str, Tuple[float, float, float, float]]
 ) -> xr.Dataset:
@@ -150,7 +207,9 @@ def process_raw_dataset(
 
     Args:
         ds_raw: Dataset with dims ``qubit``, ``shot``, ``common_factor`` and
-            data variables ``stateL1`` .. ``stateL4`` (0/1 per shot).
+            the branch variables ``state_Zplus`` .. ``state_Yminus`` as fetched
+            from the stream tags, or the already canonical ``stateL1`` ..
+            ``stateL4`` (0/1 per shot).
         params: Any object exposing ``use_confusion_correction``.
         confusion: Mapping qubit name -> ``(g_g, g_e, e_g, e_e)``.
 
@@ -162,10 +221,14 @@ def process_raw_dataset(
     Raises:
         KeyError: If a required ``stateL*`` variable is missing.
     """
-    ds = _rename_qubit_stacked(ds_raw)
+    ds = _canonical_branch_names(_rename_qubit_stacked(ds_raw))
     missing = [f"state{b}" for b in BRANCHES if f"state{b}" not in ds]
     if missing:
-        raise KeyError(f"raw dataset is missing {missing}; got {sorted(ds.data_vars)}")
+        raise KeyError(
+            f"raw dataset is missing {missing}; got {sorted(ds.data_vars)} "
+            f"(QUA stream tags must be built with stream_tag(), e.g. "
+            f"'{stream_tag('state', 'L1', 1)}')"
+        )
     summary = _expectations(ds, confusion if params.use_confusion_correction else {})
 
     for suffix, key in (("raw", "E_raw"), ("corr", "E_corr")):
@@ -450,10 +513,12 @@ def log_fitted_results(fit_results: Mapping[str, Any], log_callable) -> None:
 __all__ = [
     "BRANCHES",
     "BRANCH_ROLES",
+    "BRANCH_STREAM_TAGS",
     "ConfusionMatrixError",
     "PrepFitParameters",
     "apply_confusion_acceptance",
     "fit_raw_data",
     "log_fitted_results",
     "process_raw_dataset",
+    "stream_tag",
 ]
