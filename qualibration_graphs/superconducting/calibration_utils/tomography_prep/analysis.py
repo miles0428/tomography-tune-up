@@ -97,6 +97,20 @@ class PrepFitParameters:
     sum_raw_offset_mean: float = np.nan
     sum_raw_offset_mean_err: float = np.nan
     sum_raw_offset_expected: float = np.nan
+    sum_raw_offset_residual: float = np.nan
+    """``sum_raw_offset_mean - sum_raw_offset_expected`` (zero when the readout
+    asymmetry is the one the confusion matrix predicts)."""
+    sum_raw_offset_sigmas: float = np.nan
+    """The same residual expressed in units of ``sum_raw_offset_mean_err``."""
+    sum_corr_offset_mean: float = np.nan
+    """Sweep mean of the corrected ``S_Z``: zero only if the correction removed
+    the additive readout offset; a wrong correction numerator leaves
+    ``-2 (e_g - g_e) / (e_e - g_e)`` here."""
+    sum_corr_offset_mean_err: float = np.nan
+    degenerate_branches: str = ""
+    """Comma separated branches whose per-shot data is identical in every shot
+    and every sweep point (the fetcher fills a missing handle with zeros, so an
+    all-zero state is a data-delivery failure, never a physical result)."""
     readout_fidelity: float = np.nan
     confusion_contrast: float = np.nan
     d_max: float = np.nan
@@ -198,6 +212,40 @@ def _expectations(
     return out
 
 
+def _degenerate_branches(
+    ds: xr.Dataset, qubits: list[str]
+) -> Dict[str, Tuple[str, ...]]:
+    """Return the branches whose per-shot data is constant for each qubit.
+
+    ``XarrayDataFetcher`` fills a missing result handle with zeros instead of
+    NaN, so a qubit whose handle never arrived looks like a perfect ``|g>``
+    (``p1 = 0``, ``E = +1``) and would be fitted like real data. A 0/1 readout
+    is never constant over 500 shots and 41 points, so "every value equal" is a
+    data-delivery failure, not a physical distribution.
+
+    Args:
+        ds: Dataset with ``stateL1..stateL4`` and dims ``qubit``, ``shot``,
+            ``common_factor``.
+        qubits (list[str]): Qubit names to check.
+
+    Returns:
+        Dict[str, Tuple[str, ...]]: qubit name -> branches that are constant
+        (empty tuple when the qubit looks healthy).
+    """
+    out: Dict[str, Tuple[str, ...]] = {}
+    for qubit in qubits:
+        bad = []
+        for branch in BRANCHES:
+            state = ds[f"state{branch}"].sel(qubit=qubit)
+            if "shot" not in state.dims:
+                continue
+            values = np.asarray(state.values, dtype=float)
+            if values.size and np.all(values == values.ravel()[0]):
+                bad.append(branch)
+        out[qubit] = tuple(bad)
+    return out
+
+
 def process_raw_dataset(
     ds_raw: xr.Dataset,
     params: Any,
@@ -230,6 +278,15 @@ def process_raw_dataset(
             f"'{stream_tag('state', 'L1', 1)}')"
         )
     summary = _expectations(ds, confusion if params.use_confusion_correction else {})
+
+    qubit_names = [str(q) for q in ds.qubit.values]
+    degenerate = _degenerate_branches(ds, qubit_names)
+    for branch in BRANCHES:
+        summary[f"degenerate_{branch}"] = xr.DataArray(
+            [branch in degenerate[q] for q in qubit_names],
+            dims=("qubit",),
+            coords={"qubit": ds.qubit.values},
+        )
 
     for suffix, key in (("raw", "E_raw"), ("corr", "E_corr")):
         summary[f"S_Z_{suffix}"] = summary[f"{key}_L1"] + summary[f"{key}_L2"]
@@ -362,6 +419,20 @@ def fit_raw_data(
         sub = ds_summary.sel(qubit=qubit)
         result = PrepFitParameters(n_shots=n_shots)
 
+        degenerate = [
+            branch
+            for branch in BRANCHES
+            if f"degenerate_{branch}" in sub and bool(sub[f"degenerate_{branch}"].values)
+        ]
+        if degenerate:
+            # A constant 0/1 series is a delivery failure (missing handle filled
+            # with zeros), not a distribution: fitting it would manufacture a
+            # beautiful c* out of nothing.
+            result.degenerate_branches = ",".join(degenerate)
+            curves[qubit] = np.full(len(factors), np.nan)
+            fitted[qubit] = result
+            continue
+
         d_z = np.asarray(sub[f"D_Z_{key}"].values, dtype=float)
         s_z = np.asarray(sub[f"S_Z_{key}"].values, dtype=float)
         l3 = np.asarray(sub[f"E_{key}_L3"].values, dtype=float)
@@ -377,10 +448,21 @@ def fit_raw_data(
         result.opt_common_factor = c_star
         result.opt_common_factor_err = c_err
 
-        # S_Z (acceptance: must vanish at c*; raw sum carries the readout offset)
+        # S_Z acceptance. The value at c* is READ from the data at the grid point
+        # nearest c*, never extrapolated: S_Z and D_Z are both proportional to
+        # sin(delta_y(c)), so any straight-line extrapolation of S_Z to the D_Z
+        # zero is identically zero and would accept every readout asymmetry.
         s0, s1, s_cov, _, s_center = _weighted_linear_fit(factors, s_z, sigma_d)
         result.sum_slope = s1
-        result.sum_at_opt, result.sum_at_opt_err = _value_at(c_star, s0, s1, s_cov, s_center)
+        opt_index = (
+            int(np.argmin(np.abs(factors - c_star))) if np.isfinite(c_star) else 0
+        )
+        result.sum_at_opt = float(s_z[opt_index])
+        result.sum_at_opt_err = float(sigma_d[opt_index])
+        result.sum_corr_offset_mean = float(np.mean(s_z))
+        result.sum_corr_offset_mean_err = float(
+            np.sqrt(np.mean(sigma_d**2)) / np.sqrt(max(len(factors), 1))
+        )
 
         # L4 -> delta_x (acceptance only), L3 -> control line
         l4_fit = _weighted_linear_fit(factors, l4, np.full_like(l4, 2.0 / np.sqrt(n_shots)))
@@ -432,6 +514,16 @@ def apply_confusion_acceptance(
         None
     """
     for qubit, result in fit_results.items():
+        if result.degenerate_branches:
+            # Detected before any fit: report, never fit a constant series.
+            result.status = "failed"
+            result.success = False
+            result.failure_reason = (
+                f"degenerate readout: every shot is identical for "
+                f"{result.degenerate_branches} (a missing stream handle is filled "
+                "with zeros; check the stream tags and the fetcher shapes)"
+            )
+            continue
         entries = confusion.get(qubit)
         if entries is None:
             result.status = "failed"
@@ -443,6 +535,12 @@ def apply_confusion_acceptance(
         result.confusion_contrast = float(e_e - e_g)
         result.d_max = d_max_from_confusion(g_g, g_e, e_g, e_e)
         result.sum_raw_offset_expected = 2.0 * (e_g - g_e)
+        result.sum_raw_offset_residual = (
+            result.sum_raw_offset_mean - result.sum_raw_offset_expected
+        )
+        result.sum_raw_offset_sigmas = result.sum_raw_offset_residual / max(
+            result.sum_raw_offset_mean_err, 1e-12
+        )
 
         reasons = []
         if not np.isfinite(result.opt_common_factor):
@@ -458,10 +556,28 @@ def apply_confusion_acceptance(
                     f"|dD_Z/dc| = {abs(result.diff_slope):.3f} outside "
                     f"[{params.min_abs_slope:.3f}, {params.max_abs_slope:.3f}]"
                 )
-            if abs(result.sum_at_opt) > params.max_abs_sum_at_opt:
+            # (i) The corrected sum must lose the additive readout offset. This
+            # is a measured quantity (sweep mean of S_Z_corr), not an
+            # extrapolation of S_Z to the D_Z zero: a wrong correction leaves
+            # -2(e_g - g_e)/(e_e - g_e) here while the raw offset is untouched.
+            if abs(result.sum_corr_offset_mean) > params.max_abs_sum_at_opt:
                 reasons.append(
-                    f"|S_Z(c*)| = {abs(result.sum_at_opt):.4f} exceeds "
-                    f"{params.max_abs_sum_at_opt:.4f}"
+                    f"|S_Z_corr| sweep mean = {abs(result.sum_corr_offset_mean):.4f} "
+                    f"exceeds {params.max_abs_sum_at_opt:.4f}; the correction did "
+                    "not remove the additive readout offset"
+                )
+            # (ii) The measured raw offset must be the one the confusion matrix
+            # predicts. This is what makes the gate a measurement: it compares
+            # data against 2(e_g - g_e), not data against a model of itself.
+            sigma_limit = getattr(params, "sum_offset_tolerance_sigmas", 3.0)
+            tolerance = sigma_limit * max(result.sum_raw_offset_mean_err, 1e-12)
+            if abs(result.sum_raw_offset_residual) > tolerance:
+                reasons.append(
+                    f"S_Z_raw offset {result.sum_raw_offset_mean:+.4f} vs "
+                    f"2(e_g-g_e) = {result.sum_raw_offset_expected:+.4f}: residual "
+                    f"{result.sum_raw_offset_residual:+.4f} = "
+                    f"{result.sum_raw_offset_sigmas:+.1f} sigma exceeds "
+                    f"{sigma_limit:.1f} sigma"
                 )
         result.success = not reasons
         result.failure_reason = "; ".join(reasons)
@@ -501,7 +617,12 @@ def log_fitted_results(fit_results: Mapping[str, Any], log_callable) -> None:
             f"[{qubit}] c* = {get('opt_common_factor'):.5f} "
             f"+/- {get('opt_common_factor_err'):.5f}, "
             f"dD_Z/dc = {get('diff_slope'):.3f}, "
-            f"S_Z(c*) = {get('sum_at_opt'):+.4f}, "
+            f"S_Z_corr(c*) = {get('sum_at_opt'):+.4f} (grid point), "
+            f"S_Z_corr mean = {get('sum_corr_offset_mean'):+.4f} "
+            f"+/- {get('sum_corr_offset_mean_err'):.4f}, "
+            f"S_Z_raw mean = {get('sum_raw_offset_mean'):+.4f} vs "
+            f"2(e_g-g_e) = {get('sum_raw_offset_expected'):+.4f} "
+            f"({get('sum_raw_offset_sigmas'):+.1f} sigma), "
             f"delta_x = {get('x180_deviation_rad'):+.4f} rad, "
             f"L3(c*) = {get('control_line_at_opt'):+.4f}, "
             f"f = {get('readout_fidelity'):.3f}, status = {get('status')}"

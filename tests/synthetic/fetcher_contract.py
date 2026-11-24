@@ -109,6 +109,19 @@ def fetch(arrays, axes) -> xr.Dataset:
     return dataset
 
 
+def fake_job(arrays):
+    """Return a fake QmJob whose result handles hold ``arrays``.
+
+    Args:
+        arrays: Mapping stream name -> ndarray.
+
+    Returns:
+        _FakeJob: Stand-in for ``QmJob`` with finished handles.
+    """
+    return _FakeJob(arrays)
+
+
+
 def sweep_axes(qubit_names, n_shots: int, sweep_name: str, sweep_values):
     """Return the sweep axes of a tomography node.
 

@@ -64,7 +64,7 @@ confusion 元素的行／列語意（與 `iq_blobs/analysis.py:170-173` 一致�
 12. 對 c 線性最小平方擬合取零點得 c*；D_Z(c*) = 0 等價於 δ_y = 0（因 1 + cos δ_x ≠ 0）
 13. 寫回：`prep_y90.amplitude *= c*`
 14. 驗收：δ_x = arcsin(L4)
-15. 驗收：S_Z_raw = 2(e_g − g_e)（讀取不對稱的加性指紋），confusion 修正後 S_Z_corr → 0
+15. 驗收（讀端，兩側都要閉合）：(a) 實測的**未修正** S_Z 掃描平均必須等於 confusion 預測的 `2(e_g − g_e)`，容差取該平均值的統計誤差 3σ；(b) confusion 修正後 S_Z 的**掃描平均**必須 ≤ 0.05（500 shots 下約 5σ 的雜訊）。兩者都是實測量；不得把 S_Z 的直線擬合外插到 D_Z 零點當驗收（S_Z 與 D_Z 同為 sin δ_y(c) 的正比，該外插恆為 0，見 §11 F5-1）。
 16. 驗收：L3 → 0（控制線）
 
 節點 B：
@@ -74,7 +74,7 @@ confusion 元素的行／列語意（與 `iq_blobs/analysis.py:170-173` 一致�
 19. 擬合：D_X(a) = S·cos((π/2)(a k − 1) − φ)，S、k、φ 三個自由參數，argmax 只當初值。σ_k 實測：兩參數版 0.40%、三參數版 1.41%（41 點 × 500 shots，本 repo 實測，見 §6）。預設三參數（去偏），報告同時印兩參數版。
 20. A 殘留到 B 的偏量（兩參數版）：k_fit − 1 = −(2/π)·δ_y；δ_y = 0.05 rad → 0.9682（實測 0.9666 ± 0.0042；5000 shots 時 0.9706 ± 0.0010）
 21. 寫回：`analysis_y90.amplitude *= k`
-22. 驗收：S_raw ≤ D_X_max = 2(1 − g_e − e_g) = 4f − 2；S_raw 是**未修正尺度**的值（修正後的振幅固定在 2 附近，不能直接比上限）
+22. 驗收（讀端上限，另加下界）：`S_raw ≤ 4f − 2 = 2(1 − g_e − e_g)` 仍是上限；下界**不是**固定 1.6，而是 `S_raw ≥ min_contrast·A − 2σ_S`，其中 `A = ½(1 + cos δ_x,edge)·cos|φ|` 是在容差邊界（δ_x = 0.10 rad、|φ| ≤ 0.10 rad）的預期衰減，σ_S 是擬合振幅的誤差。`min_contrast = 1.6` 只在 δ_x = φ = 0 時等於 4f − 2；邊界上 f = 0.90 的好 qubit 給 1.590，固定門檻會把它判 failed（見 §11 F5-4）。S_raw 是**未修正尺度**的值（修正後的振幅固定在 2 附近，不能直接比上限）。
 
 ## 3. 共用模組與介面凍結
 
@@ -104,9 +104,11 @@ tests/synthetic/{make_dataset,test_prep_analysis,test_analysis_analysis}.py
 
 ### 3.3 參數類別（欄位與預設為對外承諾）
 
-節點 A `NodeSpecificParameters`：`operation_prep="prep_y90"`、`operation_x180="x180"`、`operation_projection="x90"`、`num_shots=500`、`min_common_factor=0.80`、`max_common_factor=1.20`、`common_factor_step=0.01`（41 點，1.00 在格點上）、`use_confusion_correction=True`、`min_confusion_contrast=0.10`、`success_tolerance_in_common_factor=0.20`、`max_abs_sum_at_opt=0.05`、`min_abs_slope=2.5`、`max_abs_slope=3.7`、`max_abs_x180_deviation=0.10`、`max_abs_control_line=0.10`。
+節點 A `NodeSpecificParameters`：`operation_prep="prep_y90"`、`operation_x180="x180"`、`operation_projection="x90"`、`num_shots=500`、`min_common_factor=0.80`、`max_common_factor=1.20`、`common_factor_step=0.01`（41 點，1.00 在格點上）、`use_confusion_correction=True`、`min_confusion_contrast=0.10`、`success_tolerance_in_common_factor=0.20`、`max_abs_sum_at_opt=0.05`（修正後 S_Z 的**掃描平均**上限）、`sum_offset_tolerance_sigmas=3.0`（未修正 S_Z 平均對 2(e_g − g_e) 的容差，以 σ 計）、`min_abs_slope=2.5`、`max_abs_slope=3.7`、`max_abs_x180_deviation=0.10`、`max_abs_control_line=0.10`。
 
-節點 B `NodeSpecificParameters`：`operation_prep="prep_y90"`、`operation_x180="x180"`、`operation_analysis="analysis_y90"`、`num_shots=500`、`min_amplitude_factor=0.50`、`max_amplitude_factor=1.50`、`amplitude_factor_step=0.025`（41 點）、`use_confusion_correction=True`、`min_confusion_contrast=0.10`、`fit_with_phase=True`、`min_contrast=1.6`、`max_abs_prep_asymmetry=0.05`、`success_tolerance_in_amplitude_factor=0.20`、`max_abs_phase_offset=0.10`。
+節點 B `NodeSpecificParameters`：`operation_prep="prep_y90"`、`operation_x180="x180"`、`operation_analysis="analysis_y90"`、`num_shots=500`、`min_amplitude_factor=0.50`、`max_amplitude_factor=1.50`、`amplitude_factor_step=0.025`（41 點）、`use_confusion_correction=True`、`min_confusion_contrast=0.10`、`fit_with_phase=True`、`min_contrast=1.6`（標稱 4f − 2，只在理想前置下等號）、`min_contrast_sigmas=2.0`（下界再減幾個 σ_S）、`max_abs_x180_deviation=0.10`（節點 A 的 δ_x 容差，只用來估對比衰減）、`x180_asymmetry_sigmas=3.0`（`|E+ + E−|` 的**警告**門檻，以 σ 計）、`success_tolerance_in_amplitude_factor=0.20`、`max_abs_phase_offset=0.10`。
+
+節點 B 不再有 `max_abs_prep_asymmetry`：`E+ + E− = (1 − cos δ_x)·cos δ_y` 量的是 δ_x（節點 A 的旋鈕），δ_y 只以二階出現，因此它只能是 warning，不能是阻斷條件（見 §11 F5-2）。
 
 兩者的 `Parameters` 組成照 `power_rabi/parameters.py:40-46`：`(NodeParameters, CommonNodeParameters, NodeSpecificParameters, QubitsExperimentNodeParameters)`。
 
@@ -150,7 +152,7 @@ QUA 端**不用** `.average()`：每個分支 `stream.buffer(len(掃描點)).sav
 
 - `raw`：上表的 per-shot Dataset（0/1 或 I/Q）。
 - `summary`：每點的 `p1_*`、`E_raw_*`、`E_corr_*`，A 另有 `S_Z_raw/corr`、`D_Z_raw/corr`，B 另有 `D_raw/corr`，以及 `n_shots`。
-- `fit`：每 qubit 的 fit dataclass（`asdict`）。A 的欄位含 `opt_common_factor`、`opt_common_factor_err`、`diff_slope`、`sum_at_opt`、`x180_deviation_rad`、`control_line_at_opt`、`sum_raw_offset_mean`、`amplitude_before/after`、`status`、`success`；B 含 `opt_amplitude_factor(_err)`、`amplitude_factor_two_param(_err)`、`contrast_amplitude`、`contrast_at_opt(_raw)`、`phase_offset`、`prep_asymmetry`、`d_max`、`amplitude_before/after`、`status`、`success`。
+- `fit`：每 qubit 的 fit dataclass（`asdict`）。A 的欄位含 `opt_common_factor`、`opt_common_factor_err`、`diff_slope`、`sum_at_opt`（c* 最近格點的**實測**修正後 S_Z）、`sum_corr_offset_mean(_err)`、`sum_raw_offset_mean(_err)`、`sum_raw_offset_expected`、`sum_raw_offset_residual`、`sum_raw_offset_sigmas`、`x180_deviation_rad`、`control_line_at_opt`、`degenerate_branches`、`amplitude_before/after`、`status`、`success`；B 含 `opt_amplitude_factor(_err)`、`amplitude_factor_two_param(_err)`、`contrast_amplitude`、`contrast_at_opt(_raw)(_err)`、`contrast_threshold`、`phase_offset`、`x180_asymmetry(_err)`（舊鍵 `prep_asymmetry` 保留為別名）、`degenerate_branches`、`d_max`、`amplitude_before/after`、`status`、`success`。
 - `confusion`：`{g_g, g_e, e_g, e_e, source}`；`source` 現階段一律 `unknown`（平台沒有記錄欄位是誰寫的，見 §8）。
 - `figures`：`{"expectation"}`（A）／`{"contrast"}`（B）。
 
@@ -172,10 +174,17 @@ QUA 端**不用** `.average()`：每個分支 `stream.buffer(len(掃描點)).sav
 | 節點 B 兩參數偏量（δ_y=+0.05） | −3.18% | −3.34%（500 shots，σ 0.42%）／−2.94%（5000 shots，σ 0.10%） |
 | 節點 B 三參數（δ_y=+0.05） | 1.000 | 1.00638 ± 0.01393 |
 | φ（應等於 δ_y） | +0.05 | +0.0669 ± 0.0225 |
-| 讀取上限（g_e=e_g=0.10、f=0.90） | S_raw = 1.60 | 1.5951（修正尺度 1.9938） |
+| 讀取上限（g_e=e_g=0.10、f=0.90） | S_raw = 1.60 | 1.5951（修正尺度 1.9938）；有效下界 1.5760 → success（見 §11 F5-4） |
 | 控制組 D0（零注入）k−1 | 0 | +0.00261 ± 0.01185（三參數）／+0.00362 ± 0.00309（兩參數） |
 
-機時（預設參數，shot 週期 = 熱化 5·T1 = 50 µs ＋ readout 2.5 µs ＋ depletion 2.5 µs ＋ gate ≤ 0.16 µs ≈ 55 µs）：節點 A 41 點 × 4 線 × 500 shots × 55 µs ≈ 4.5 s／qubit；節點 B 41 點 × 2 分支 × 500 shots × 55 µs ≈ 2.3 s／qubit。T1 未給時 thermal reset 取 10 µs（`base_transmon.py:88,273`），此時 A ≈ 2.2 s、B ≈ 1.1 s。
+機時（預設參數，shot 週期 ＝ reset ＋ readout 2.5 µs ＋ depletion 2.5 µs ＋ gate ≤ 0.16 µs）。reset 有兩種型態，shot 週期差 3.6 倍，兩個都要照實際用的那一種算：
+
+| reset 型態 | reset 時長 | shot 週期 | 節點 A（41 點 × 4 線 × 500 shots） | 節點 B（41 點 × 2 分支 × 500 shots） |
+|---|---|---|---|---|
+| thermal（`5·T1`；T1 = 10 µs 時） | 50 µs | 55.16 µs | 82,000 shots × 55.16 µs ≈ **4.52 s** | 41,000 shots × 55.16 µs ≈ **2.26 s** |
+| active（單次 measure＋條件 π，約 10 µs，已含它自己的那次 readout） | 10 µs | 15.16 µs | 82,000 shots × 15.16 µs ≈ **1.24 s** | 41,000 shots × 15.16 µs ≈ **0.62 s** |
+
+`thermalization_time = 5·T1`（T1 未給時以 10 µs 代入，`base_transmon.py:126-131`）；T1 若為 100 µs，thermal reset 變 500 µs、shot 週期 505.16 µs，上表整列要乘 9.2。舊版把「T1 未給、reset 10 µs」那組寫成 A ≈ 2.2 s／B ≈ 1.1 s，等於用 27 µs 的週期，已更正。
 
 ## 7. 與本卡的偏離（實測後才發現，已在此記錄）
 
@@ -193,6 +202,8 @@ QUA 端**不用** `.average()`：每個分支 `stream.buffer(len(掃描點)).sav
 4. `qubit.xy.play(op, amplitude_scale=a)` 對新建 operation 是否接受（先例是 `04b_power_rabi.py:127`，但那是既有 gate）。
 5. `confusion` 的來源節點無法自動判定（`07_iq_blobs.py:259-260` 與 `08b_readout_power_optimization.py:237` 寫同一欄位），`source` 一律 `unknown`。
 6. 節點檔以**腳本方式執行**時框架會立刻跑 action 鏈（本次 smoke test 實見 `Running action custom_param`），所以在 repo root 直接 exec 會踩 skill 的陷阱 2（`_default` 錯誤）。「import 不載入 QUA」只對靜態編譯成立：`Quam.load()` 只出現在 `custom_param` 與 `create_qua_program` 兩個函式體內。
+7. `record_state_updates(interactive_only=True)` 的第二層限制未驗（編譯檔不可讀）：GUI／orchestrator 是非 interactive 路徑，若它連簡單型別都不記，`update_state` 的振幅寫回在 app 上機時可能完全不落檔。FIX-05 只把物件建立移進 context，讓它有機會被記；實際是否落進 `state.json` 仍只能上機驗（首跑：`grep -c prep_y90 state.json`，再看有無 `length`／`axis_angle`，第二次執行看 provenance 是 `loaded` 還是 `created`）。
+8. 刪掉 `n` 這條 scalar stream 後，「第一次 `update_dataset()` 不拋」已用真 fetcher ＋ 假 job 在本機驗過（`tests/synthetic/test_fetch_and_degenerate.py`）；仍未驗的是 QOP 端 `save_all` 實際回傳的維序（`shot` × `factor`）是否如文件所述，節點在執行後會印 `results["raw"].sizes` 並在 `shot != num_shots` 時警告。
 
 ## 9. 檔案佈局與部署（不變）
 
@@ -207,6 +218,19 @@ repo 內路徑前綴 `qualibration_graphs/superconducting/` 直接對到 `qolab-
 | R-1 | 節點 A 的 tag `stateL1_1`／`I_L1_1` 不被 fetcher 分組（base 含數字） | tag 改由 `stream_tag()` 產生（`state_Zplus_1` 等），analysis 端在 `process_raw_dataset` 內改名回 `stateL1..L4` | `test_stream_tags_are_grouped_by_the_real_fetcher`：正則直接從 `fetcher.py` 原始碼取出，12 條 tag 全匹配＋legacy tag 必須 NO MATCH＋stacking 後含 `qubit` 維＋`process_raw_dataset` 可消費 |
 | R-2 | `update_state` 索引只在 `create_qua_program` 才有的 namespace key | 改為 `ensure_tomography_operations(qubit)` ＋機器當前 amplitude；`confusion`／`confusion_note` 在 `analyse_data` 缺鍵時從機器 state 重讀 | 無自動化（需 Qualibrate 節點物件）；以抽取真實 `update_state` 原始碼＋replay 形狀 namespace 的 harness 實跑驗過 |
 | R-3 | `expectation.py` docstring 寫 `(p − e_g)/(e_e − e_g)`，程式是 `(p − g_e)/(e_e − g_e)` | docstring 兩處改成程式版（分子 `g_e`） | `test_confusion_correction_uses_the_false_positive_numerator`：非對稱 confusion 解析值 1e-12 級比對＋錯版距離 0.1818＋docstring 字面斷言 |
+
+## 11. 審查修正紀錄（PHY763-FIX-05，2026-11-23，第四輪複審）
+
+來源：`.task_state/reviewer4a-physics_20261123.md`、`reviewer4b-platform_20261123.md`、`reviewer4c-tests_20261123.md`。物理判準（L1..L4、D_Z、S_Z、c\*、k、4f − 2 的定義）一字未動；只改驗收門檻的**計算方式**與資料流。
+
+| # | 原缺陷 | 修正 | 擋住復發的測試 |
+|---|---|---|---|
+| F5-1（NEW-1） | `sum_at_opt` 是 S_Z 直線擬合外插到 D_Z 零點；S_Z 與 D_Z 同為 sin δ_y(c) 的正比，該外插恆為 0（實測讀出不對稱 2(e_g−g_e)=0.10 仍給 0.000000、status=success） | 移除外插驗收。改為 (a) 實測未修正 S_Z 掃描平均 vs `2(e_g−g_e)`，容差 3σ（`sum_offset_tolerance_sigmas`）；(b) 修正後 S_Z 掃描平均 ≤ 0.05。兩值與差都寫進 `results["fit"]` 與 log | `test_acceptance_guards.py` 的 G1 兩支；FIX-05 報告的突變 M-A1／A2，及把 `_correct_p` 分子換成 `e_g` 的突變（實測 `sum_corr_offset_mean` 由 −0.003 變 +0.222 → failed） |
+| F5-2（NEW-2） | 節點 B 的 `prep_asymmetry` 名為 prep 卻是阻斷條件；它量的是 `E+ + E− = (1−cos δ_x)cos δ_y`（δ_y 二階），δ_x ≤ 0.10 時真值 ≤ 0.005，卻以固定 0.05 門檻在乾淨資料上造成約 2% 假失敗 | 改名 `x180_asymmetry`，降為 warning，門檻改成其自身統計誤差的 `x180_asymmetry_sigmas = 3.0` 倍；文字明說它量的是 δ_x | `test_prerequisite_warning_is_produced_and_never_blocks`、`test_prep_error_alone_never_fails_node_b`（12 seeds，δ_y = 0.30、δ_x = 0.05，全部成功且至少一次 |E+ + E−| > 0.05，證明舊門檻只咬雜訊）、`test_prep_asymmetry_is_gone_from_the_blocking_path` |
+| F5-3（P-1／P-2／P-3） | `n_st.save("n")` 的 handle 是 `(N,)`，與 `save_all` 的 `(N,F)` 不符，第一次 `update_dataset()` 必拋 `ValueError`；`get("n", 0)` 恆 0；缺 handle 以 0 補，全 0 state 被當成 E=+1 擬合 | 刪掉 `n` 這條 stream；進度改讀 `dataset.sizes["shot"]`；`process_raw_dataset` 偵測「每一 shot、每一點都相同」的分支並在 `fit_raw_data` 前判 failed | `test_fetch_and_degenerate.py`：真 fetcher ＋ 假 job 的第一次 `update_dataset` 不拋、`(N,)` 對照組必須拋、A/B 都能把退化 qubit 判 failed 且不擬合；AST 守 `n_st`/`get("n")` 不得回來（突變 M-P1 紅） |
+| F5-4（NEW-4） | `S_raw ≥ 1.6` 只在 δ_x = φ = 0 等於 4f − 2；容差邊界（δ_x = 0.10、φ = 0.10）的好 qubit 給 1.590，被誤判 failed | 下界改為 `1.6·½(1+cos δ_x,edge)·cos|φ| − 2σ_S`，並把 `contrast_threshold` 寫進結果與 log | `test_contrast_bound_follows_the_tolerance_edge`（f = 0.90、δ_x = δ_y = 0.10、S_raw = 1.5957、bound = 1.5760 → success） |
+| F5-5（Q-1／Q-2） | 新 operation 的物件建立在 `record_state_updates()` 之外（stub 只記簡單型別），物件永無機會進 state；`custom_param` 的溯源行在 `modes.external` 被跳過，GUI 上機看不到 | `custom_param`、`create_qua_program`、`update_state` 內的 `ensure_tomography_operations*` 全部移進 `record_state_updates()`；新增 `log_operation_provenance` action（`skip_if=not node.modes.external`）補上 GUI 路徑 | `test_both_nodes_log_provenance_in_custom_param`（既有）＋ 節點原始碼 AST 檢查；真持久化只能上機驗（見 §8） |
+| F5-6（BLUEPRINT 機時） | 「T1 未給、reset 10 µs」那組寫成 A ≈ 2.2 s／B ≈ 1.1 s（等於 27 µs 週期），與 15.16 µs 差 1.8 倍；且只寫了一種 reset | §6 改為兩種型態的表格（thermal 5·T1 → 55.16 µs；active 10 µs → 15.16 µs），總時分別 4.52/2.26 s 與 1.24/0.62 s | 文件數字以 `41×線數×500×週期` 複算（見報告） |
 
 ## 附錄 A：qolab-start 事實（行號）
 

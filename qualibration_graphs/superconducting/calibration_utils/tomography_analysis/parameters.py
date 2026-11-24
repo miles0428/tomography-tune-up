@@ -34,9 +34,19 @@ class NodeSpecificParameters(RunnableParameters):
     fit_with_phase: bool = True
     """Three-parameter fit (S, k, phi). The two-parameter result is always reported."""
     min_contrast: float = 1.6
-    """Minimum fitted fringe amplitude; 1.6 is equivalent to readout f >= 0.90."""
-    max_abs_prep_asymmetry: float = 0.05
-    """Acceptance: |E+ + E-| at the optimum must stay below this value."""
+    """Nominal lower bound on the fitted fringe amplitude. 1.6 equals 4f - 2 only
+    for f = 0.90 with delta_x = phi = 0; the acceptance rescales it by the
+    attenuation expected at the tolerance edge and subtracts a few sigma."""
+    min_contrast_sigmas: float = 2.0
+    """Number of fit sigmas subtracted from the rescaled contrast bound, so a qubit
+    sitting exactly on the tolerance edge is not failed by its own noise."""
+    max_abs_x180_deviation: float = 0.10
+    """Node A's |delta_x| acceptance, used only to size the contrast allowance
+    (the analysis node does not measure delta_x itself)."""
+    x180_asymmetry_sigmas: float = 3.0
+    """Warning: |E+ + E-| above this many sigma of its own error. E+ + E- measures
+    (1 - cos delta_x) cos delta_y, i.e. the x180 residual, not the prep residual,
+    so it can never block the node."""
     success_tolerance_in_amplitude_factor: float = 0.20
     """Maximum |k - 1| for a successful calibration."""
     max_abs_phase_offset: float = 0.10

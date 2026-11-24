@@ -117,7 +117,30 @@ def custom_param(node: QualibrationNode[Parameters, Quam]):
     if node.machine is None:
         node.machine = Quam.load()
     for qubit in get_qubits(node):
-        records = ensure_tomography_operations_with_source(qubit)
+        # The operation objects must be created inside a recording context: the
+        # state recorder only keeps simple types, and an object created outside
+        # it never gets a chance to reach state.json.
+        with node.record_state_updates():
+            records = ensure_tomography_operations_with_source(qubit)
+        for role, record in records.items():
+            node.log(format_operation_provenance(qubit.name, role, record))
+
+
+# %% {Operation_provenance_external}
+@node.run_action(skip_if=not node.modes.external)
+def log_operation_provenance(node: QualibrationNode[Parameters, Quam]):
+    """Log the operation origin on the path where ``custom_param`` is skipped.
+
+    ``custom_param`` is skipped whenever Qualibrate loads the machine itself
+    (GUI / orchestrator), which is exactly the path where a failed persistence is
+    hardest to see. This action covers it so the provenance line is emitted on
+    every run, not only from the IDE.
+    """
+    if node.machine is None:
+        node.machine = Quam.load()
+    for qubit in get_qubits(node):
+        with node.record_state_updates():
+            records = ensure_tomography_operations_with_source(qubit)
         for role, record in records.items():
             node.log(format_operation_provenance(qubit.name, role, record))
 
@@ -153,7 +176,10 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
     # already-corrected amplitude again.
     amplitude_before = {}
     for q in qubits:
-        names = ensure_tomography_operations(q)
+        # Created inside the recording context so the object has a path into
+        # state.json; the amplitude is recorded in node.results separately.
+        with node.record_state_updates():
+            names = ensure_tomography_operations(q)
         amplitude_before[q.name] = float(q.xy.operations[names["analysis"]].amplitude)
     node.results["amplitude_before"] = amplitude_before
 
@@ -179,7 +205,6 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
 
     with program() as node.namespace["qua_program"]:
         n = declare(int)
-        n_st = declare_stream()
         a = declare(fixed)
         if use_state_discrimination:
             state = {b: [declare(int) for _ in range(num_qubits)] for b in branches}
@@ -208,7 +233,6 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
             align()
 
             with for_(n, 0, n < n_shots, n + 1):
-                save(n, n_st)
                 with for_(*from_array(a, amplitude_factors)):
                     # ---- plus branch: only the preparation pulse, then the analysis pulse
                     for i, qubit in multiplexed_qubits.items():
@@ -238,7 +262,6 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
                     read_out(multiplexed_qubits, "minus")
 
         with stream_processing():
-            n_st.save("n")
             for i in range(num_qubits):
                 for branch in branches:
                     # Built by stream_tag() so the node cannot drift from the
@@ -276,13 +299,24 @@ def execute_qua_program(node: QualibrationNode[Parameters, Quam]):
         node.namespace["job"] = job = qm.execute(node.namespace["qua_program"])
         data_fetcher = XarrayDataFetcher(job, node.namespace["sweep_axes"])
         for dataset in data_fetcher:
+            # Progress from the dataset itself: ``data_fetcher.get("n", 0)`` is
+            # always 0 because ndarray handles never enter ``fetcher.data``.
+            shots_done = int(dataset.sizes.get("shot", 0))
             progress_counter(
-                data_fetcher.get("n", 0),
+                shots_done,
                 node.parameters.num_shots,
                 start_time=data_fetcher.t_start,
             )
         node.log(job.execution_report())
     node.results["raw"] = dataset
+    node.log(f"[{node.name}] raw dataset dims: {dict(dataset.sizes)}")
+    if int(dataset.sizes.get("shot", -1)) != node.parameters.num_shots:
+        node.log(
+            f"[{node.name}] shot dimension is {dataset.sizes.get('shot')} but "
+            f"num_shots = {node.parameters.num_shots}; the fetcher may have "
+            "transposed the axes (it only checks shapes, not axis order)",
+            level="warning",
+        )
 
 
 # %% {Load_historical_data}

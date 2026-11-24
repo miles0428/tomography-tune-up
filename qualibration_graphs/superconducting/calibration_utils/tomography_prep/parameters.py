@@ -37,7 +37,13 @@ class NodeSpecificParameters(RunnableParameters):
     success_tolerance_in_common_factor: float = 0.20
     """Maximum |c* - 1| for a successful calibration."""
     max_abs_sum_at_opt: float = 0.05
-    """Acceptance: |S_Z| at c* must stay below this value."""
+    """Acceptance: the sweep mean of the CORRECTED S_Z must stay below this.
+    It is a measured mean (sigma ~ 0.01 at 500 shots), so 0.05 is about 5 sigma;
+    the old check extrapolated the S_Z line to the D_Z zero and was identically
+    zero, i.e. it accepted every readout asymmetry."""
+    sum_offset_tolerance_sigmas: float = 3.0
+    """Acceptance: the measured raw S_Z offset (mean over the sweep) must match
+    the confusion prediction 2(e_g - g_e) within this many sigma of the mean."""
     min_abs_slope: float = 2.5
     """Minimum |dD_Z/dc| (theory pi at delta_x = delta_y = 0)."""
     max_abs_slope: float = 3.7
