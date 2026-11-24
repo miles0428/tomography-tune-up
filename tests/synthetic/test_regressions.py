@@ -38,106 +38,19 @@ from calibration_utils.tomography_common.expectation import (  # noqa: E402
 from calibration_utils.tomography_prep import analysis as prep_analysis  # noqa: E402
 
 
-# --------------------------------------------------------------------------- #
-# Fake job: the minimum that ``XarrayDataFetcher`` + ``fetching_tool`` touch.
-# --------------------------------------------------------------------------- #
-class _FakeHandle:
-    """Stand-in for one result handle (``wait_for_values`` / ``is_processing``)."""
-
-    def __init__(self, data):
-        self._data = data
-
-    def wait_for_values(self, number_of_values: int):
-        """Return immediately: the fake job is already finished."""
-        return None
-
-    def is_processing(self) -> bool:
-        """Return False: acquisition is over."""
-        return False
+# The fake job, the fetcher run and the grouping pattern live in
+# ``fetcher_contract`` so that every test that needs the real fetcher uses one
+# adapter and one (installed-source) copy of the tag rules.
+from fetcher_contract import (  # noqa: E402
+    fetch as _fetch,
+    grouping_pattern as _fetcher_grouping_pattern,
+    sweep_axes as _sweep_axes,
+)
 
 
-class _FakeResultHandles:
-    """Stand-in for ``job.result_handles``: names, handles and ``fetch_results``."""
-
-    def __init__(self, arrays):
-        self._arrays = dict(arrays)
-
-    def keys(self):
-        """Return the stream names of the fake job."""
-        return list(self._arrays)
-
-    def get(self, name: str) -> _FakeHandle:
-        """Return the handle of one stream."""
-        return _FakeHandle(self._arrays[name])
-
-    def __getattr__(self, name: str) -> _FakeHandle:
-        """Support ``hasattr(result_handles, stream_name)`` as ``fetching_tool`` does."""
-        try:
-            return _FakeHandle(self._arrays[name])
-        except KeyError as exc:
-            raise AttributeError(name) from exc
-
-    def is_processing(self) -> bool:
-        """Return False: nothing is left to process."""
-        return False
-
-    def fetch_results(self, wait_until_done: bool = False, stream_names=None):
-        """Return the stored arrays for the requested streams."""
-        names = list(stream_names) if stream_names is not None else list(self._arrays)
-        return {name: self._arrays[name] for name in names}
-
-
-class _FakeJob:
-    """Stand-in for a ``QmJob`` with finished result handles."""
-
-    def __init__(self, arrays):
-        self.result_handles = _FakeResultHandles(arrays)
-
-
-def _fetch(arrays, axes):
-    """Run ``arrays`` through the real ``XarrayDataFetcher`` and return its dataset.
-
-    Args:
-        arrays: Mapping stream name -> ndarray, as ``save_all`` would return.
-        axes: Sweep axes exactly as the node builds them.
-
-    Returns:
-        xr.Dataset: The last dataset yielded by the fetcher.
-    """
-    from qualibration_libs.data.fetcher import XarrayDataFetcher
-
-    dataset = None
-    for dataset in XarrayDataFetcher(_FakeJob(arrays), axes):
-        pass
-    assert dataset is not None, "the fetcher yielded no dataset"
-    return dataset
-
-
-def _sweep_axes(qubit_names, n_shots: int, factors: np.ndarray):
-    """Return the sweep axes of node A (same order as ``create_qua_program``)."""
-    return {
-        "qubit": xr.DataArray(list(qubit_names)),
-        "shot": xr.DataArray(np.arange(n_shots), attrs={"long_name": "shot index"}),
-        "common_factor": xr.DataArray(factors, attrs={"long_name": "prep_y90 amplitude factor"}),
-    }
-
-
-def _fetcher_grouping_pattern() -> str:
-    """Return the grouping regex literally used by ``XarrayDataFetcher``.
-
-    The pattern is a literal inside ``_update_qubit_data_arrays`` rather than a
-    module constant, so it is read from the installed source. A copy of the regex
-    in this file would only prove that the copy matches itself.
-    """
-    from qualibration_libs.data.fetcher import XarrayDataFetcher
-
-    source = inspect.getsource(XarrayDataFetcher._update_qubit_data_arrays)
-    match = re.search(r're\.match\(r"([^"]+)"', source)
-    assert match is not None, (
-        "the grouping regex is no longer a literal in _update_qubit_data_arrays; "
-        "re-derive this test against the installed fetcher"
-    )
-    return match.group(1)
+def _sweep_axes_node_a(qubit_names, n_shots: int, factors):
+    """Return the sweep axes of node A (``common_factor``)."""
+    return _sweep_axes(qubit_names, n_shots, "common_factor", factors)
 
 
 # --------------------------------------------------------------------------- #
@@ -176,7 +89,7 @@ def test_stream_tags_are_grouped_by_the_real_fetcher():
                 0, 2, size=(n_shots, factors.size)
             ).astype(np.int8)
 
-    dataset = _fetch(arrays, _sweep_axes(qubit_names, n_shots, factors))
+    dataset = _fetch(arrays, _sweep_axes_node_a(qubit_names, n_shots, factors))
     for branch in prep_analysis.BRANCHES:
         grouped = f"state_{prep_analysis.BRANCH_STREAM_TAGS[branch]}_"
         assert grouped in dataset.data_vars, f"{grouped} missing; got {sorted(dataset.data_vars)}"
@@ -205,7 +118,7 @@ def test_stream_tags_are_grouped_by_the_real_fetcher():
                 iq_arrays[prep_analysis.stream_tag(prefix, branch, qubit_index)] = rng.normal(
                     size=(n_shots, factors.size)
                 )
-    iq_dataset = _fetch(iq_arrays, _sweep_axes(qubit_names, n_shots, factors))
+    iq_dataset = _fetch(iq_arrays, _sweep_axes_node_a(qubit_names, n_shots, factors))
     for prefix in ("I", "Q"):
         grouped = f"{prefix}_{prep_analysis.BRANCH_STREAM_TAGS['L1']}_"
         assert "qubit" in iq_dataset[grouped].dims, f"{grouped} lost the qubit dimension"

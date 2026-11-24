@@ -31,6 +31,29 @@ from calibration_utils.tomography_common.expectation import (
 BRANCHES: Tuple[str, ...] = ("plus", "minus")
 
 
+def stream_tag(prefix: str, branch: str, qubit_index: int) -> str:
+    """Return the QUA stream tag of one branch of one qubit.
+
+    ``XarrayDataFetcher`` groups result handles with
+    ``([a-zA-Z_]+?(?:_(c|t)+)?)(\\d+)$`` (fetcher.py), so the base segment may
+    hold letters and underscores only and the digits are the trailing qubit
+    index. Node B's branch names (``plus`` / ``minus``) already satisfy that, and
+    every ``save_all`` goes through this function so the node cannot drift from
+    the contract the fetcher and the analysis share.
+
+    Args:
+        prefix (str): ``state``, ``I`` or ``Q``.
+        branch (str): One of :data:`BRANCHES`.
+        qubit_index (int): One-based qubit position in the batch.
+
+    Returns:
+        str: A tag of the form ``state_plus_1``.
+    """
+    if branch not in BRANCHES:
+        raise ValueError(f"unknown branch {branch!r}; expected one of {BRANCHES}")
+    return f"{prefix}_{branch}_{qubit_index}"
+
+
 @dataclass
 class AnalysisFitParameters:
     """Fit results for one qubit (field names are part of the interface)."""
@@ -384,4 +407,5 @@ __all__ = [
     "fit_raw_data",
     "log_fitted_results",
     "process_raw_dataset",
+    "stream_tag",
 ]

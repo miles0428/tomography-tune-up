@@ -18,6 +18,10 @@ from calibration_utils.tomography_common.expectation import (
     confusion_elements,
 )
 from calibration_utils.tomography_common.ops import ensure_tomography_operations
+from calibration_utils.tomography_common.replay import (
+    resolve_amplitude_before,
+    resolve_confusion,
+)
 from calibration_utils.tomography_prep import (
     BRANCHES,
     Parameters,
@@ -132,8 +136,14 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
     # The two operations this node owns; created on first use, never overwritten.
     # Nothing is cached in the namespace: update_state re-derives the operation
     # from the qubit so that a load_data_id replay works without this action.
+    # The pre-run amplitude is recorded in node.results, not only in the
+    # namespace, because the write-back is multiplicative: a replay that read
+    # the machine value would multiply the already-corrected amplitude again.
+    amplitude_before = {}
     for q in qubits:
-        ensure_tomography_operations(q)
+        names = ensure_tomography_operations(q)
+        amplitude_before[q.name] = float(q.xy.operations[names["prep"]].amplitude)
+    node.results["amplitude_before"] = amplitude_before
 
     # Read the readout confusion matrix once, with an explicit failure per qubit.
     confusion, confusion_note = _read_confusion(
@@ -299,17 +309,28 @@ def load_data(node: QualibrationNode[Parameters, Quam]):
 @node.run_action(skip_if=node.parameters.simulate)
 def analyse_data(node: QualibrationNode[Parameters, Quam]):
     """Reduce the per-shot data to expectations, fit D_Z and store every result level."""
-    confusion = node.namespace.get("confusion")
-    confusion_note = node.namespace.get("confusion_note")
-    if confusion is None:
-        # load_data_id replay: create_qua_program never ran, so re-read the matrix
-        # from the machine state instead of indexing a namespace key that does not exist.
-        confusion, confusion_note = _read_confusion(
-            node.namespace["qubits"], node.parameters.min_confusion_contrast, node.log
-        )
-        node.namespace["confusion"] = confusion
-        node.namespace["confusion_note"] = confusion_note
-        node.log("confusion matrix re-read from the machine state (replay path)")
+    qubits = node.namespace["qubits"]
+    # Three-tier provenance: the matrix the run used wins over the machine state,
+    # which may have been rewritten by 07_iq_blobs since the acquisition. The
+    # machine is contacted once, and only for qubits the first two tiers cannot
+    # answer; a qubit no tier can answer is reported as failed, not corrected
+    # with a default matrix.
+    confusion, confusion_note, confusion_tier = resolve_confusion(
+        [qubit.name for qubit in qubits],
+        node.results.get("confusion"),
+        node.namespace.get("confusion"),
+        node.namespace.get("confusion_note"),
+        lambda: _read_confusion(
+            qubits, node.parameters.min_confusion_contrast, node.log
+        ),
+        node.log,
+    )
+    node.namespace["confusion"] = confusion
+    node.namespace["confusion_note"] = confusion_note
+    node.log(
+        "confusion matrix per qubit (tier): "
+        + ", ".join(f"{name}={tier}" for name, tier in confusion_tier.items())
+    )
     node.results["summary"] = process_raw_dataset(node.results["raw"], node.parameters, confusion)
     ds_fit, fit_results = fit_raw_data(node.results["summary"], node.parameters)
     apply_confusion_acceptance(fit_results, confusion, node.parameters)
@@ -323,6 +344,7 @@ def analyse_data(node: QualibrationNode[Parameters, Quam]):
             "e_g": (confusion[name][2] if confusion.get(name) else None),
             "e_e": (confusion[name][3] if confusion.get(name) else None),
             "source": (confusion_note or {}).get(name, "unknown"),
+            "tier": confusion_tier.get(name, "missing"),
         }
         for name in node.results["fit"]
     }
@@ -353,14 +375,25 @@ def plot_data(node: QualibrationNode[Parameters, Quam]):
 def update_state(node: QualibrationNode[Parameters, Quam]):
     """Multiply the prep amplitude by c* when the fit succeeded."""
     with node.record_state_updates():
+        recorded = node.results.get("amplitude_before")
         for qubit in node.namespace["qubits"]:
             result = node.results["fit"][qubit.name]
             # Only node.results and the machine state are read here: the
-            # amplitude_before / operation_names namespace keys exist only after
-            # create_qua_program, so indexing them broke every load_data_id replay.
+            # operation_names namespace key exists only after create_qua_program.
+            # The amplitude recorded at acquisition time wins over the machine
+            # value, so replaying the same dataset cannot apply c* twice.
             names = ensure_tomography_operations(qubit)
             operation = qubit.xy.operations[names["prep"]]
-            amplitude_before = float(operation.amplitude)
+            amplitude_before, amplitude_source = resolve_amplitude_before(
+                recorded, result.get("amplitude_before"), qubit.name, float(operation.amplitude)
+            )
+            if amplitude_source == "machine" and node.parameters.load_data_id is not None:
+                node.log(
+                    f"[{qubit.name}] no recorded pre-run amplitude in the results; "
+                    "falling back to the machine value, so a replay may re-apply the "
+                    "correction",
+                    level="warning",
+                )
             result["amplitude_before"] = amplitude_before
             if node.outcomes.get(qubit.name) == "failed":
                 result["amplitude_after"] = amplitude_before
@@ -369,7 +402,8 @@ def update_state(node: QualibrationNode[Parameters, Quam]):
             result["amplitude_after"] = float(operation.amplitude)
             node.log(
                 f"[{qubit.name}] prep_y90.amplitude {amplitude_before:.6g} -> "
-                f"{result['amplitude_after']:.6g} (c* = {result['opt_common_factor']:.5f}); "
+                f"{result['amplitude_after']:.6g} (c* = {result['opt_common_factor']:.5f}, "
+                f"base from {amplitude_source}); "
                 f"x90 = {float(qubit.xy.operations['x90'].amplitude):.6g}, "
                 f"x180 = {float(qubit.xy.operations['x180'].amplitude):.6g} (untouched)"
             )
