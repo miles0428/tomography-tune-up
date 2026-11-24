@@ -17,7 +17,11 @@ from calibration_utils.tomography_common.expectation import (
     ConfusionMatrixError,
     confusion_elements,
 )
-from calibration_utils.tomography_common.ops import ensure_tomography_operations
+from calibration_utils.tomography_common.ops import (
+    ensure_tomography_operations,
+    ensure_tomography_operations_with_source,
+    format_operation_provenance,
+)
 from calibration_utils.tomography_common.replay import (
     resolve_amplitude_before,
     resolve_confusion,
@@ -104,9 +108,18 @@ def _read_confusion(qubits, min_contrast: float, log_callable):
 # %% {Custom_param}
 @node.run_action(skip_if=node.modes.external)
 def custom_param(node: QualibrationNode[Parameters, Quam]):
-    """Load the QUAM machine for local (IDE) execution and allow local overrides."""
+    """Load the QUAM machine for local (IDE) execution and log operation origin.
+
+    The provenance line is emitted on every run (simulate or hardware), so an
+    operation that was rebuilt from its template gate instead of being read back
+    from ``state.json`` is visible in the log rather than silently reset.
+    """
     if node.machine is None:
         node.machine = Quam.load()
+    for qubit in get_qubits(node):
+        records = ensure_tomography_operations_with_source(qubit)
+        for role, record in records.items():
+            node.log(format_operation_provenance(qubit.name, role, record))
 
 
 # %% {Create_QUA_program}
