@@ -109,6 +109,8 @@ for q, v in st["qubits"].items():
 - `state.json` 裡找不到剛寫回的 `prep_y90`
 - 第二次執行時 provenance 仍顯示 `created`（表示 state 沒落地，後面所有寫回都不可信）
 - `outcome` 是 `failed` 且原因是 confusion 缺失 —— 先補 `07_iq_blobs`
+- **`04b_power_rabi` 回報 success 但校準後的 x180 振幅變化超過 ±50%**（實測案例：0.09144 → 0.03540，×0.39）。讀出沒有對比時 Rabi 擬合仍會套出一個周期並回 success，這是 silent wrong answer —— 看到這種倍率就退回原值，先修讀出。
+- **`07_iq_blobs` 的對比 < 0.80**（|e_e − e_g|）。實測壞掉時是 0.010（fidelity 0.508），正常是 0.90 以上。
 
 ---
 
@@ -124,3 +126,21 @@ for q, v in st["qubits"].items():
 ## 8. 回滾
 
 本節點只寫回兩個欄位（`prep_y90.amplitude`、`analysis_y90.amplitude`），不動 `x180`／`x90`／`y90`／`-y90`。要回到校準前，把這兩個 operation 的 `amplitude` 設回模板閘的值（`y90` 與 `-y90` 的 amplitude），或直接從 qualibrate 的 state 歷史還原該時間點的 state。
+
+
+---
+
+## 9. 冷回閘門（冰箱暖機後的第一個窗口）
+
+冰箱在 2026-11-24 起暖機六天，11/30 冷回，之後有一段重新校準期。冷回後**不要直接跑 20/21**，按這個順序：
+
+| 步 | 節點 | 通過條件 |
+|---|---|---|
+| 1 | `02a_resonator_spectroscopy` | 共振腔凹陷在預期頻段、對比可見 |
+| 2 | `02b_resonator_spectroscopy_vs_power` | 選定的讀出功率仍在線性區 |
+| 3 | `04b_power_rabi` | 振幅變化在 ±20% 內；×0.39 這種倍率代表讀出還沒好 |
+| 4 | `07_iq_blobs` | **\|e_e − e_g\| ≥ 0.80**，否則停 |
+| 5 | `20_tomography_prep` | 斜率在 [2.5, 3.7]、\|c*−1\| ≤ 0.20、修正後 \|S_Z\| ≤ 0.05 |
+| 6 | `21_tomography_analysis` | k ∈ [0.80, 1.20]、contrast ≥ 4f−2 − 2σ |
+
+第 4 步不過就停 —— 這條是本輪唯一真正擋下「在雜訊上擬合」的閘門。另外冷回後先重新 `pull_state.py`，不要沿用暖機前那份本機 state（它帶著壞掉的 x180 與 confusion）。
