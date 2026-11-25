@@ -18,13 +18,37 @@ from .expectation import (
     parse_confusion_matrix,
     readout_fidelity,
 )
+from .result_handles import (
+    EmptyHandleError,
+    MissingHandleError,
+    ResultHandleError,
+    ShapeMismatchError,
+    SweepLayout,
+    degenerate_blocks,
+    describe_axes,
+    format_degenerate_report,
+    read_shot_resolved_dataset,
+    require_shot_count,
+    split_stream_tag,
+)
 
 __all__ = [
     "ConfusionMatrixError",
+    "EmptyHandleError",
     "MIN_CONFUSION_CONTRAST",
+    "MissingHandleError",
+    "ResultHandleError",
+    "ShapeMismatchError",
+    "SweepLayout",
     "confusion_elements",
     "d_max_from_confusion",
+    "degenerate_blocks",
+    "describe_axes",
     "expectation",
+    "format_degenerate_report",
     "parse_confusion_matrix",
+    "read_shot_resolved_dataset",
     "readout_fidelity",
+    "require_shot_count",
+    "split_stream_tag",
 ]

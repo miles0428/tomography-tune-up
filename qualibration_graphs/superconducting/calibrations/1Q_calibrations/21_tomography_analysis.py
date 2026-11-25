@@ -1,8 +1,10 @@
 # %% {Imports}
+import time
+from dataclasses import asdict
+
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
-from dataclasses import asdict
 
 from qm.qua import *
 
@@ -26,7 +28,14 @@ from calibration_utils.tomography_common.replay import (
     resolve_amplitude_before,
     resolve_confusion,
 )
+from calibration_utils.tomography_common.result_handles import (
+    degenerate_blocks,
+    format_degenerate_report,
+    read_shot_resolved_dataset,
+    require_shot_count,
+)
 from calibration_utils.tomography_analysis import (
+    BRANCHES,
     Parameters,
     apply_acceptance,
     fit_raw_data,
@@ -37,7 +46,6 @@ from calibration_utils.tomography_analysis import (
 )
 from qualibration_libs.parameters import get_qubits
 from qualibration_libs.runtime import simulate_and_plot
-from qualibration_libs.data import XarrayDataFetcher
 
 # %% {Description}
 description = """
@@ -201,7 +209,9 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
     prep = node.parameters.operation_prep
     x180 = node.parameters.operation_x180
     analysis = node.parameters.operation_analysis
-    branches = ("plus", "minus")
+    # One source for the branch order: the streams below and the handles read in
+    # execute_qua_program must agree, so both use the module constant.
+    branches = BRANCHES
 
     with program() as node.namespace["qua_program"]:
         n = declare(int)
@@ -265,7 +275,8 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
             for i in range(num_qubits):
                 for branch in branches:
                     # Built by stream_tag() so the node cannot drift from the
-                    # grouping contract the analysis side and the fetcher share.
+                    # tag <-> variable contract execute_qua_program and the
+                    # analysis side share.
                     if use_state_discrimination:
                         state_st[branch][i].buffer(len(amplitude_factors)).save_all(
                             stream_tag("state", branch, i + 1)
@@ -292,31 +303,47 @@ def simulate_qua_program(node: QualibrationNode[Parameters, Quam]):
 # %% {Execute}
 @node.run_action(skip_if=node.parameters.load_data_id is not None or node.parameters.simulate)
 def execute_qua_program(node: QualibrationNode[Parameters, Quam]):
-    """Execute the QUA program and store the per-shot dataset in ``node.results["raw"]``."""
+    """Execute the QUA program and store the per-shot dataset in ``node.results["raw"]``.
+
+    Both branches are read straight from ``job.result_handles``: the handles hold
+    ``save_all`` data, i.e. a shot-resolved array per branch, which is exactly what
+    ``process_raw_dataset`` expects. ``XarrayDataFetcher`` cannot serve them -- its
+    contract is an array *without* the shot dimension (``ref_shape == axes_shape``),
+    so it raises ``Axes and arrays have incompatible shapes``.
+    """
     qmm = node.machine.connect()
     config = node.machine.generate_config()
+    axes = node.namespace["sweep_axes"]
+    # Same helper, same branch order as create_qua_program: the tags must be the
+    # ones the program actually saved.
+    prefixes = ("state",) if node.parameters.use_state_discrimination else ("I", "Q")
+    tags = [
+        stream_tag(prefix, branch, index)
+        for index in range(1, int(axes["qubit"].size) + 1)
+        for branch in BRANCHES
+        for prefix in prefixes
+    ]
+    started_at = time.time()
     with qm_session(qmm, config, timeout=node.parameters.timeout) as qm:
         node.namespace["job"] = job = qm.execute(node.namespace["qua_program"])
-        data_fetcher = XarrayDataFetcher(job, node.namespace["sweep_axes"])
-        for dataset in data_fetcher:
-            # Progress from the dataset itself: ``data_fetcher.get("n", 0)`` is
-            # always 0 because ndarray handles never enter ``fetcher.data``.
-            shots_done = int(dataset.sizes.get("shot", 0))
-            progress_counter(
-                shots_done,
-                node.parameters.num_shots,
-                start_time=data_fetcher.t_start,
-            )
+        dataset = read_shot_resolved_dataset(job, tags, axes, log=node.log)
         node.log(job.execution_report())
+    # ``num_shots`` is the execution contract, not a hint.
+    require_shot_count(dataset, node.parameters.num_shots)
     node.results["raw"] = dataset
     node.log(f"[{node.name}] raw dataset dims: {dict(dataset.sizes)}")
-    if int(dataset.sizes.get("shot", -1)) != node.parameters.num_shots:
-        node.log(
-            f"[{node.name}] shot dimension is {dataset.sizes.get('shot')} but "
-            f"num_shots = {node.parameters.num_shots}; the fetcher may have "
-            "transposed the axes (it only checks shapes, not axis order)",
-            level="warning",
-        )
+    # A constant per-shot block is a delivery failure, never a physical result.
+    degenerate = degenerate_blocks(dataset)
+    node.results["raw_degenerate"] = {name: list(qubits) for name, qubits in degenerate.items()}
+    report = format_degenerate_report(degenerate)
+    if report:
+        node.log(f"[{node.name}] {report}", level="warning")
+    last_shot_index = int(dataset.sizes.get("shot", 0)) - 1
+    progress_counter(
+        last_shot_index,
+        node.parameters.num_shots,
+        start_time=started_at,
+    )
 
 
 # %% {Load_historical_data}

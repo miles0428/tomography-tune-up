@@ -34,12 +34,13 @@ BRANCHES: Tuple[str, ...] = ("plus", "minus")
 def stream_tag(prefix: str, branch: str, qubit_index: int) -> str:
     """Return the QUA stream tag of one branch of one qubit.
 
-    ``XarrayDataFetcher`` groups result handles with
-    ``([a-zA-Z_]+?(?:_(c|t)+)?)(\\d+)$`` (fetcher.py), so the base segment may
-    hold letters and underscores only and the digits are the trailing qubit
-    index. Node B's branch names (``plus`` / ``minus``) already satisfy that, and
-    every ``save_all`` goes through this function so the node cannot drift from
-    the contract the fetcher and the analysis share.
+    The tag is ``<prefix>_<branch>_<one-based qubit index>``; the trailing integer
+    is split off by ``calibration_utils.tomography_common.result_handles``, so the
+    rest (``state_plus``) is the variable name the analysis sees. Every
+    ``save_all`` goes through this function so the node cannot drift from the
+    contract the reader and the analysis share. The branch names are letters
+    only (a frozen naming rule), which keeps a human reading the log from
+    confusing ``state_plus_1`` with a branch that carries a digit.
 
     Args:
         prefix (str): ``state``, ``I`` or ``Q``.

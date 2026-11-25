@@ -43,15 +43,15 @@ BRANCH_ROLES: Dict[str, str] = {
     "L3": "<Y> of R_y(pi/2+d_y)|0> (control line, identically 0)",
     "L4": "<Y> of R_y(pi/2+d_y)R_x(pi+d_x)|0> (acceptance: sin d_x)",
 }
-#: Letters-only stream-token per branch. ``XarrayDataFetcher`` groups result
-#: handles with ``([a-zA-Z_]+?(?:_(c|t)+)?)(\\d+)$`` (fetcher.py, the regex is a
-#: literal inside ``_update_qubit_data_arrays``), i.e. the base segment may hold
-#: letters and underscores only and the digits are the trailing qubit index.
-#: A token containing a digit (``L1``) makes every key unmatched, so the fetched
-#: variables keep their raw names, lose the ``qubit`` dimension and
-#: :func:`process_raw_dataset` raises ``KeyError``. The tokens also avoid the
-#: ``plus``/``minus`` words used by node B so that the two nodes can never share
-#: a grouped base.
+#: Letters-only stream-token per branch. The tokens are frozen: saved results,
+#: the analysis renames and the synthetic tests all address the four lines by
+#: these names. The letters-only rule itself was a requirement of
+#: ``XarrayDataFetcher``'s grouping regex (``([a-zA-Z_]+?(?:_(c|t)+)?)(\d+)$``);
+#: since PHY763-FIX-06 the nodes read ``job.result_handles`` directly, so the
+#: rule is kept only because a digit token would now make ``state_L1_1``
+#: indistinguishable from a ``state_L`` tag of qubit 1 in a human log. The tokens
+#: also avoid the ``plus``/``minus`` words used by node B so that the two nodes
+#: can never share a variable name.
 BRANCH_STREAM_TAGS: Dict[str, str] = {
     "L1": "Zplus",
     "L2": "Zminus",
@@ -69,9 +69,9 @@ def stream_tag(prefix: str, branch: str, qubit_index: int) -> str:
         qubit_index (int): One-based qubit position in the batch.
 
     Returns:
-        str: A tag of the form ``state_Zplus_1``, whose base segment
-        (``state_Zplus_``) is letters and underscores only, so that
-        ``XarrayDataFetcher`` stacks it along the ``qubit`` dimension.
+        str: A tag of the form ``state_Zplus_1``; the trailing integer is the
+        one-based qubit index, and the base (``state_Zplus``) is the variable
+        name :func:`process_raw_dataset` receives from the result-handle reader.
     """
     return f"{prefix}_{BRANCH_STREAM_TAGS[branch]}_{qubit_index}"
 
