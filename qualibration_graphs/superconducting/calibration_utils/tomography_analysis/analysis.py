@@ -179,7 +179,8 @@ def process_raw_dataset(
             bad, dims=("qubit",), coords={"qubit": ds.qubit.values}
         )
     summary["n_shots"] = xr.DataArray(int(ds.sizes.get("shot", 0)))
-    summary.attrs["correction_applied"] = use_correction
+    # h5netcdf refuses boolean attrs; 0/1 keeps the value machine-readable.
+    summary.attrs["correction_applied"] = int(bool(use_correction))
     return summary
 
 

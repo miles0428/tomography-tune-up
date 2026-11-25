@@ -47,6 +47,7 @@ offline with a fake job.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -438,6 +439,11 @@ def read_shot_resolved_dataset(
                 "shorter qubit axis than the sweep declares"
             )
         stacked = np.stack([per_qubit[index] for index in range(1, len(layout.qubit_names) + 1)])
+        # QUA discriminated states arrive as bool; netCDF rejects boolean data
+        # variables (h5netcdf CompatibilityError), so they are stored as int8 --
+        # the same dtype the synthetic datasets use.
+        if stacked.dtype == bool:
+            stacked = stacked.astype(np.int8)
         data_vars[variable] = xr.DataArray(
             stacked,
             dims=DATASET_DIMS + (layout.sweep_dim,),
@@ -451,7 +457,12 @@ def read_shot_resolved_dataset(
             "num_points": layout.num_points,
             "sweep_dim": layout.sweep_dim,
             "stream_tags": list(tags),
-            "handle_shapes": {tag: list(shape) for tag, shape in raw_shapes.items()},
+            # netCDF attrs accept only str / Number / ndarray / list of those, so the
+            # per-tag shape mapping is stored as JSON text (dict attrs raise TypeError
+            # at node.save()).
+            "handle_shapes": json.dumps(
+                {tag: list(shape) for tag, shape in raw_shapes.items()}, sort_keys=True
+            ),
             "shot_source": "job.result_handles[tag].fetch_all()",
         }
     )

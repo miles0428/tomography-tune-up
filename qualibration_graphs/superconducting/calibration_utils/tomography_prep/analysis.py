@@ -21,6 +21,7 @@ object, so the whole chain is testable without a chip state.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Tuple
 
@@ -291,8 +292,10 @@ def process_raw_dataset(
     for suffix, key in (("raw", "E_raw"), ("corr", "E_corr")):
         summary[f"S_Z_{suffix}"] = summary[f"{key}_L1"] + summary[f"{key}_L2"]
         summary[f"D_Z_{suffix}"] = summary[f"{key}_L1"] - summary[f"{key}_L2"]
-    summary.attrs["correction_applied"] = bool(params.use_confusion_correction)
-    summary.attrs["branch_roles"] = BRANCH_ROLES
+    # h5netcdf refuses boolean attrs; 0/1 keeps the value machine-readable.
+    summary.attrs["correction_applied"] = int(bool(params.use_confusion_correction))
+    # netCDF attrs cannot hold a dict; JSON text keeps the mapping readable.
+    summary.attrs["branch_roles"] = json.dumps(BRANCH_ROLES, sort_keys=True)
     return summary
 
 
