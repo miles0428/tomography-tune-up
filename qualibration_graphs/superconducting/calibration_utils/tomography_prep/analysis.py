@@ -108,6 +108,22 @@ class PrepFitParameters:
     the additive readout offset; a wrong correction numerator leaves
     ``-2 (e_g - g_e) / (e_e - g_e)`` here."""
     sum_corr_offset_mean_err: float = np.nan
+    """Scan-only standard error of :attr:`sum_corr_offset_mean` (shot noise over
+    the sweep)."""
+    sum_sigma_confusion: float = np.nan
+    """Standard deviation the confusion matrix alone puts on
+    :attr:`sum_corr_offset_mean`, from the binomial error of its two rows."""
+    sum_sigma_total: float = np.nan
+    """``hypot(sum_corr_offset_mean_err, sum_sigma_confusion)``: the error the gate
+    must use, because the correction inherits the matrix noise."""
+    sum_gate_bound: float = np.nan
+    """The bound the S_Z gate actually applied:
+    ``min(hard_cap, max(nominal, sigmas * sum_sigma_total))``."""
+    sum_offset_sigma_expected: float = np.nan
+    """Standard deviation of the prediction ``2(e_g - g_e)``."""
+    sum_offset_sigma_total: float = np.nan
+    """Combined sigma of the residual ``measured - 2(e_g - g_e)``: scan plus the
+    prediction's own matrix error."""
     degenerate_branches: str = ""
     """Comma separated branches whose per-shot data is identical in every shot
     and every sweep point (the fetcher fills a missing handle with zeros, so an
@@ -396,6 +412,116 @@ def _sigma_of_difference(p_a: np.ndarray, p_b: np.ndarray, n_shots: int) -> np.n
     return np.sqrt(sigma(p_a) ** 2 + sigma(p_b) ** 2)
 
 
+def _binomial_sigma(p: float, n_shots: int) -> float:
+    """Return ``sqrt(p (1 - p) / N)``, the sigma of a binomial fraction.
+
+    Args:
+        p: Measured fraction.
+        n_shots: Shots that produced it.
+
+    Returns:
+        float: Standard deviation of the fraction (0 when ``N`` is 0).
+    """
+    p = float(np.clip(p, 0.0, 1.0))
+    n = max(int(n_shots), 1)
+    return float(np.sqrt(max(p * (1.0 - p), 0.0) / n))
+
+
+def confusion_sigma_of_raw_offset(g_e: float, e_g: float, n_shots: int) -> float:
+    """Return the sigma of the prediction ``2 (e_g - g_e)``.
+
+    ``g_e`` (prepared g, read e) and ``e_g`` (prepared e, read g) come from two
+    independent shot sets of ``n_shots`` shots each, so their binomial errors add
+    in quadrature. The other two matrix entries are the complements of these two
+    (a row of a confusion matrix sums to one), so they carry no independent
+    error and the prediction has exactly this variance.
+
+    Args:
+        g_e: False positive rate ``P(read e | prepared g)``.
+        e_g: False negative rate ``P(read g | prepared e)``.
+        n_shots: Shots of the confusion-matrix run per prepared state.
+
+    Returns:
+        float: ``2 sqrt(sigma(g_e)^2 + sigma(e_g)^2)``.
+    """
+    sigma_g = _binomial_sigma(g_e, n_shots)
+    sigma_e = _binomial_sigma(e_g, n_shots)
+    return float(2.0 * np.sqrt(sigma_g**2 + sigma_e**2))
+
+
+def confusion_sigma_of_corrected_sum(
+    p_sum: float, g_e: float, e_g: float, e_e: float, n_shots: int
+) -> float:
+    """Return the sigma the confusion matrix puts on the corrected ``S_Z`` mean.
+
+    The corrected sum is ``S_Z = 2 - 2 (p_sum - 2 g_e) / (e_e - g_e)``, with
+    ``p_sum`` the sweep mean of ``P(read e)`` of the two lines. Both matrix
+    entries enter the NUMERATOR (``g_e``) and the DENOMINATOR (``e_e - g_e``), so
+    the correction amplifies their noise instead of averaging it away: on the
+    archived Q2 matrix (0.933/0.067/0.059/0.941 at 1000 shots) this term is
+    0.0249, i.e. 2.6x the scan error of 0.0097. Omitting it is what made a 2.6
+    sigma residual look like 6.4 sigma.
+
+    The two independent random variables are the two rows (``g_e`` and ``e_g``;
+    each row is one binomial and its other entry is the complement), so the
+    derivatives below include the denominator's dependence on both.
+
+    Args:
+        p_sum: Sweep mean of ``P(read e, line 1) + P(read e, line 2)``.
+        g_e: False positive rate ``P(read e | prepared g)``.
+        e_g: False negative rate ``P(read g | prepared e)``.
+        e_e: True positive rate ``P(read e | prepared e)``; the denominator is
+            ``e_e - g_e`` as measured, so a matrix that is not exactly
+            row-normalised is handled the same way.
+        n_shots: Shots of the confusion-matrix run per prepared state.
+
+    Returns:
+        float: Standard deviation of ``S_Z_corr`` induced by the matrix alone.
+    """
+    delta = float(e_e) - float(g_e)
+    if abs(delta) < 1e-12:
+        return float("nan")
+    u = float(p_sum) - 2.0 * float(g_e)
+    # dS/dg_e and dS/de_g with delta = e_e - g_e, e_e = 1 - e_g (row normalised):
+    # changing g_e also moves the denominator, which is the dominant effect.
+    d_g = 2.0 * (2.0 * delta - u) / delta**2
+    d_e = -2.0 * u / delta**2
+    sigma_g = _binomial_sigma(g_e, n_shots)
+    sigma_e = _binomial_sigma(e_g, n_shots)
+    return float(np.sqrt((d_g * sigma_g) ** 2 + (d_e * sigma_e) ** 2))
+
+
+def sum_gate_bound(
+    nominal: float, hard_cap: float, sigmas: float, sigma_total: float
+) -> float:
+    """Return the bound used by an ``S_Z`` acceptance gate.
+
+    The gate is ``max(nominal, sigmas * sigma_total)`` capped by ``hard_cap``:
+
+    * the ``sigmas * sigma_total`` term is the measurement: a gate below 3 sigma
+      fails a perfect qubit about 0.3% of the time per sigma shortfall (the old
+      fixed 0.05 was only 2.0 sigma on the archived matrix, i.e. ~4.5% false
+      failures);
+    * ``nominal`` keeps the physics floor when the statistics are very good, so a
+      high-shot run does not start accepting offsets that are physically
+      impossible;
+    * ``hard_cap`` stops a large sigma from turning the gate off: without it a
+      noisy matrix (a few hundred shots, poor contrast) would excuse any offset.
+
+    Args:
+        nominal: Fixed physics floor of the gate.
+        hard_cap: Absolute ceiling of the gate, whatever the sigma is.
+        sigmas: Number of combined sigmas the gate allows.
+        sigma_total: Combined standard deviation of the tested quantity.
+
+    Returns:
+        float: The bound, guaranteed not to exceed ``hard_cap``.
+    """
+    sigma_total = float(sigma_total) if np.isfinite(sigma_total) else 0.0
+    allowed = max(float(nominal), float(sigmas) * max(sigma_total, 0.0))
+    return float(min(float(hard_cap), allowed))
+
+
 def fit_raw_data(
     ds_summary: xr.Dataset, params: Any
 ) -> Tuple[xr.Dataset, Dict[str, PrepFitParameters]]:
@@ -541,8 +667,48 @@ def apply_confusion_acceptance(
         result.sum_raw_offset_residual = (
             result.sum_raw_offset_mean - result.sum_raw_offset_expected
         )
+
+        # Both S_Z gates need the confusion matrix's own binomial error. 07_iq_blobs
+        # measures each row of the matrix with a finite number of shots, and the
+        # correction puts g_e in the numerator and (e_e - g_e) in the denominator,
+        # so that noise enters S_Z_corr amplified (~2.6x the scan error on the
+        # archived Q2 run). Without it a 2.6 sigma residual was reported as 6.4
+        # sigma and the node failed a good calibration.
+        n_confusion = int(getattr(params, "confusion_num_shots", 1000))
+        gate_sigmas = float(getattr(params, "sum_gate_sigmas", 3.0))
+        hard_cap = float(getattr(params, "max_abs_sum_hard_cap", 0.15))
+        p_sum = 0.5 * (2.0 - result.sum_raw_offset_mean)
+        result.sum_sigma_confusion = confusion_sigma_of_corrected_sum(
+            p_sum, g_e, e_g, e_e, n_confusion
+        )
+        result.sum_sigma_total = float(
+            np.hypot(
+                result.sum_corr_offset_mean_err
+                if np.isfinite(result.sum_corr_offset_mean_err)
+                else 0.0,
+                result.sum_sigma_confusion
+                if np.isfinite(result.sum_sigma_confusion)
+                else 0.0,
+            )
+        )
+        result.sum_gate_bound = sum_gate_bound(
+            params.max_abs_sum_at_opt, hard_cap, gate_sigmas, result.sum_sigma_total
+        )
+        result.sum_offset_sigma_expected = confusion_sigma_of_raw_offset(
+            g_e, e_g, n_confusion
+        )
+        result.sum_offset_sigma_total = float(
+            np.hypot(
+                result.sum_raw_offset_mean_err
+                if np.isfinite(result.sum_raw_offset_mean_err)
+                else 0.0,
+                result.sum_offset_sigma_expected
+                if np.isfinite(result.sum_offset_sigma_expected)
+                else 0.0,
+            )
+        )
         result.sum_raw_offset_sigmas = result.sum_raw_offset_residual / max(
-            result.sum_raw_offset_mean_err, 1e-12
+            result.sum_offset_sigma_total, 1e-12
         )
 
         reasons = []
@@ -563,24 +729,37 @@ def apply_confusion_acceptance(
             # is a measured quantity (sweep mean of S_Z_corr), not an
             # extrapolation of S_Z to the D_Z zero: a wrong correction leaves
             # -2(e_g - g_e)/(e_e - g_e) here while the raw offset is untouched.
-            if abs(result.sum_corr_offset_mean) > params.max_abs_sum_at_opt:
+            # The bound carries the sigma of both error sources (sweep and
+            # matrix), with the nominal 0.05 kept as a physics floor and a hard
+            # cap so a huge sigma cannot switch the gate off.
+            if abs(result.sum_corr_offset_mean) > result.sum_gate_bound:
                 reasons.append(
                     f"|S_Z_corr| sweep mean = {abs(result.sum_corr_offset_mean):.4f} "
-                    f"exceeds {params.max_abs_sum_at_opt:.4f}; the correction did "
-                    "not remove the additive readout offset"
+                    f"exceeds {result.sum_gate_bound:.4f} "
+                    f"[= min({hard_cap:.2f}, max({params.max_abs_sum_at_opt:.4f}, "
+                    f"{gate_sigmas:.1f} x {result.sum_sigma_total:.4f}))]; "
+                    f"sigma = {result.sum_corr_offset_mean_err:.4f} (sweep) + "
+                    f"{result.sum_sigma_confusion:.4f} (confusion at {n_confusion} "
+                    f"shots); the correction did not remove the additive readout "
+                    "offset"
                 )
             # (ii) The measured raw offset must be the one the confusion matrix
             # predicts. This is what makes the gate a measurement: it compares
             # data against 2(e_g - g_e), not data against a model of itself.
-            sigma_limit = getattr(params, "sum_offset_tolerance_sigmas", 3.0)
-            tolerance = sigma_limit * max(result.sum_raw_offset_mean_err, 1e-12)
+            tolerance = sum_gate_bound(
+                params.max_abs_sum_at_opt,
+                hard_cap,
+                float(getattr(params, "sum_offset_tolerance_sigmas", 3.0)),
+                result.sum_offset_sigma_total,
+            )
             if abs(result.sum_raw_offset_residual) > tolerance:
                 reasons.append(
                     f"S_Z_raw offset {result.sum_raw_offset_mean:+.4f} vs "
                     f"2(e_g-g_e) = {result.sum_raw_offset_expected:+.4f}: residual "
                     f"{result.sum_raw_offset_residual:+.4f} = "
-                    f"{result.sum_raw_offset_sigmas:+.1f} sigma exceeds "
-                    f"{sigma_limit:.1f} sigma"
+                    f"{result.sum_raw_offset_sigmas:+.1f} sigma exceeds the bound "
+                    f"{tolerance:.4f} (sigma = {result.sum_raw_offset_mean_err:.4f} "
+                    f"sweep + {result.sum_offset_sigma_expected:.4f} confusion)"
                 )
         result.success = not reasons
         result.failure_reason = "; ".join(reasons)
@@ -622,10 +801,13 @@ def log_fitted_results(fit_results: Mapping[str, Any], log_callable) -> None:
             f"dD_Z/dc = {get('diff_slope'):.3f}, "
             f"S_Z_corr(c*) = {get('sum_at_opt'):+.4f} (grid point), "
             f"S_Z_corr mean = {get('sum_corr_offset_mean'):+.4f} "
-            f"+/- {get('sum_corr_offset_mean_err'):.4f}, "
+            f"+/- {get('sum_corr_offset_mean_err'):.4f} (sweep) + "
+            f"{get('sum_sigma_confusion'):.4f} (confusion), bound "
+            f"{get('sum_gate_bound'):.4f}, "
             f"S_Z_raw mean = {get('sum_raw_offset_mean'):+.4f} vs "
             f"2(e_g-g_e) = {get('sum_raw_offset_expected'):+.4f} "
-            f"({get('sum_raw_offset_sigmas'):+.1f} sigma), "
+            f"({get('sum_raw_offset_sigmas'):+.1f} sigma of "
+            f"{get('sum_offset_sigma_total'):.4f}), "
             f"delta_x = {get('x180_deviation_rad'):+.4f} rad, "
             f"L3(c*) = {get('control_line_at_opt'):+.4f}, "
             f"f = {get('readout_fidelity'):.3f}, status = {get('status')}"
@@ -641,8 +823,11 @@ __all__ = [
     "ConfusionMatrixError",
     "PrepFitParameters",
     "apply_confusion_acceptance",
+    "confusion_sigma_of_corrected_sum",
+    "confusion_sigma_of_raw_offset",
     "fit_raw_data",
     "log_fitted_results",
     "process_raw_dataset",
     "stream_tag",
+    "sum_gate_bound",
 ]

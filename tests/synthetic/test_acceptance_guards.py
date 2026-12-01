@@ -43,6 +43,9 @@ from make_dataset import Injection, make_analysis_dataset, make_prep_dataset  # 
 PREP_DEFAULTS = {
     "success_tolerance_in_common_factor": 0.20,
     "max_abs_sum_at_opt": 0.05,
+    "sum_gate_sigmas": 3.0,
+    "max_abs_sum_hard_cap": 0.15,
+    "confusion_num_shots": 1000,
     "sum_offset_tolerance_sigmas": 3.0,
     "min_abs_slope": 2.5,
     "max_abs_slope": 3.7,

@@ -7,7 +7,26 @@ Frozen physics, quoted from BLUEPRINT.md section 2 (do not re-derive here):
 
 The node scans the analysis amplitude factor ``a`` and fits the whole fringe
 with a free amplitude, so the extremum is located by the fit and not by
-``argmax``. Only ``k`` is written back.
+``argmax``.
+
+Two amplitudes must never be confused, because the scan variable sits INSIDE the
+fit argument:
+
+* ``analysis_gain`` (``k``): the fitted coefficient of ``a``. It is "how many
+  quarter turns the pulse really plays at the amplitude the run started from".
+  It is NOT a position on the scan axis.
+* ``amplitude_factor_opt`` (``a_opt``): the measured extremum of the fringe,
+  ``a_opt = (1 + 2 phi/pi) / k``. When the phase is pinned to zero it equals
+  ``1/k``.
+
+The correction written back is ``write_back_factor = 1/k``: multiplying the pulse
+amplitude by ``1/k`` makes the pulse play exactly ``pi/2`` at ``a = 1``. The old
+code multiplied by ``k`` -- the coefficient -- which doubled the rotation error
+instead of removing it (+2.4% -> +4.8% on the archived Q2 run) and, because the
+fringe is extremal there (first derivative zero), cost only 0.0019 in D_X and
+passed the 0.20 tolerance silently. ``write_back_direction`` therefore blocks
+success for any factor that would move the predicted extremum further from
+``a = 1``.
 
 The module never imports ``qm`` / ``quam``.
 """
@@ -59,7 +78,36 @@ def stream_tag(prefix: str, branch: str, qubit_index: int) -> str:
 class AnalysisFitParameters:
     """Fit results for one qubit (field names are part of the interface)."""
 
+    analysis_gain: float = np.nan
+    """Fitted coefficient ``k`` of the scan variable inside the argument,
+    ``D_X(a) = S cos[(pi/2)(a k - 1) - phi]``. It is a GAIN (quarter turns at the
+    starting amplitude), not a position on the scan axis. The correction is
+    ``1/k``; see :attr:`write_back_factor`."""
+    analysis_gain_err: float = np.nan
+    amplitude_factor_opt: float = np.nan
+    """Measured extremum of the fringe, ``a_opt = (1 + 2 phi/pi)/k``. Equal to
+    ``1/k`` only when ``phi = 0``; a nonzero phase is node A's residual
+    (``phi = delta_y``) and is not reachable by an amplitude knob."""
+    amplitude_factor_opt_err: float = np.nan
+    """Standard error of :attr:`amplitude_factor_opt`, propagated with the full
+    ``(k, phi)`` covariance. A naive quadrature over the two marginal errors
+    overestimates it by ~4x here, because ``corr(k, phi) ~ +0.96`` makes the two
+    errors cancel along the direction that moves the peak."""
+    write_back_factor: float = np.nan
+    """The multiplicative correction actually applied to the pulse amplitude,
+    ``1/k``. Never the raw coefficient."""
+    write_back_direction_ok: bool = False
+    """True only if applying :attr:`write_back_factor` moves the predicted
+    extremum closer to ``a = 1``. False blocks success: at an extremum the first
+    derivative vanishes, so a reversed write-back is invisible in D_X."""
+    peak_factor_before: float = np.nan
+    """Predicted extremum before the write-back, ``1/k`` (phase-pinned peak)."""
+    peak_factor_after: float = np.nan
+    """Predicted extremum after the write-back, ``1/(k * write_back_factor)``."""
     opt_amplitude_factor: float = np.nan
+    """Deprecated alias of :attr:`analysis_gain`, kept only so results saved
+    before PHY763-FIX-07 stay readable. Its name is misleading (it holds the
+    coefficient, not the optimum), so new code must not read it."""
     opt_amplitude_factor_err: float = np.nan
     contrast_amplitude: float = np.nan
     contrast_amplitude_err: float = np.nan
@@ -194,6 +242,100 @@ def _model_two_param(a, s, k):
     return s * np.cos(0.5 * np.pi * (np.asarray(a) * k - 1.0))
 
 
+def fringe_peak_from_gain(gain: float) -> float:
+    """Return the predicted fringe extremum of the phase-pinned model, ``1/gain``.
+
+    The scan variable sits inside the fit argument, so ``D_X`` is extremal where
+    ``a k = 1``: with the phase pinned to zero the extremum is ``a = 1/k``. This
+    is a POSITION on the scan axis; :func:`write_back_multiplier` returns the
+    same number for a different purpose, and conflating the two is exactly the
+    historical defect (multiplying by ``k`` instead of ``1/k``).
+
+    Args:
+        gain (float): Fitted coefficient ``k`` of the scan variable.
+
+    Returns:
+        float: ``1/k``, or NaN when ``k`` is not a usable number.
+    """
+    if not np.isfinite(gain) or gain == 0.0:
+        return float("nan")
+    return 1.0 / float(gain)
+
+
+def optimal_amplitude_factor(gain: float, phase: float) -> float:
+    """Return the measured extremum of the fringe, ``(1 + 2 phi/pi)/gain``.
+
+    The free phase ``phi`` shifts the extremum of ``S cos[(pi/2)(a k - 1) - phi]``
+    away from ``1/k`` by ``2 phi/pi``. ``phi`` is the preparation residual
+    ``delta_y`` (node A's knob), so the shift is a prerequisite residual, not
+    something the analysis amplitude can remove.
+
+    Args:
+        gain (float): Fitted coefficient ``k``.
+        phase (float): Fitted phase ``phi`` in radians.
+
+    Returns:
+        float: ``a_opt``, or NaN when either input is unusable.
+    """
+    if not np.isfinite(gain) or not np.isfinite(phase) or gain == 0.0:
+        return float("nan")
+    return (1.0 + 2.0 * float(phase) / np.pi) / float(gain)
+
+
+def write_back_multiplier(gain: float) -> float:
+    """Return the factor the node multiplies the pulse amplitude by: ``1/gain``.
+
+    Multiplying the amplitude by ``1/k`` makes the analysis pulse play exactly
+    ``pi/2`` at ``a = 1`` (the rotation is strictly linear in the amplitude, see
+    the review's waveform-area check). Multiplying by ``k`` squares the error
+    instead of removing it.
+
+    Args:
+        gain (float): Fitted coefficient ``k``.
+
+    Returns:
+        float: ``1/k``, or NaN when ``k`` is not usable.
+    """
+    return fringe_peak_from_gain(gain)
+
+
+def write_back_direction(
+    gain: float, factor: float
+) -> Tuple[bool, float, float]:
+    """Check that ``factor`` moves the predicted extremum towards ``a = 1``.
+
+    This is the non-silent guard for the historical defect. The fringe is
+    extremal, so its first derivative vanishes there: a write-back in the wrong
+    direction costs only a second-order amount of signal (0.0019 of 1.93 on the
+    archived run) and every amplitude tolerance passes it. The direction can only
+    be checked from the fit parameters, not from the data.
+
+    Peak positions are compared in the phase-pinned convention ``a_peak = 1/k``
+    (for ``phi != 0`` the measured extremum is :func:`optimal_amplitude_factor`;
+    its offset from 1 is node A's phase residual and is recorded separately, it
+    is not something the amplitude knob can cancel).
+
+    Args:
+        gain (float): Fitted coefficient ``k`` before the write-back.
+        factor (float): Candidate multiplicative correction.
+
+    Returns:
+        Tuple[bool, float, float]: ``(ok, distance_before, distance_after)`` where
+        the distances are ``|a_peak - 1|`` before and after applying ``factor``.
+        ``ok`` is False whenever either distance is not finite, the factor is not
+        positive, or the extremum does not move strictly closer to 1.
+    """
+    if not np.isfinite(gain) or gain <= 0.0:
+        return False, float("nan"), float("nan")
+    if not np.isfinite(factor) or factor <= 0.0:
+        return False, float("nan"), float("nan")
+    before = abs(fringe_peak_from_gain(gain) - 1.0)
+    after = abs(fringe_peak_from_gain(gain * float(factor)) - 1.0)
+    if not np.isfinite(before) or not np.isfinite(after):
+        return False, before, after
+    return bool(after < before), float(before), float(after)
+
+
 def _sigma_of_difference(p_a: np.ndarray, p_b: np.ndarray, n_shots: int) -> np.ndarray:
     """Binomial sigma of ``E_a - E_b`` for two independent shot sets.
 
@@ -255,6 +397,7 @@ def fit_raw_data(ds_summary: xr.Dataset, params: Any) -> Tuple[xr.Dataset, Dict[
         start_k = float(a_values[int(np.argmax(np.abs(d_values)))])
         p0 = [max(float(np.max(np.abs(d_values))), 0.1), max(start_k, 0.1), 0.0]
         bounds = ([0.0, 0.1, -np.pi], [10.0, 3.0, np.pi])
+        cov_kphi = None
         try:
             popt, pcov = curve_fit(
                 _model_three_param,
@@ -269,10 +412,15 @@ def fit_raw_data(ds_summary: xr.Dataset, params: Any) -> Tuple[xr.Dataset, Dict[
             perr = np.sqrt(np.diag(pcov))
             result.contrast_amplitude = float(popt[0])
             result.contrast_amplitude_err = float(perr[0])
+            # The three-parameter coefficient keeps its historical field name so
+            # results saved before PHY763-FIX-07 stay readable, but new code reads
+            # ``analysis_gain`` below, which is the coefficient of the model that
+            # actually decides the write-back.
             result.opt_amplitude_factor = float(popt[1])
             result.opt_amplitude_factor_err = float(perr[1])
             result.phase_offset = float(popt[2])
             result.phase_offset_err = float(perr[2])
+            cov_kphi = np.asarray(pcov, dtype=float)[1:, 1:]
             residual = d_values - _model_three_param(a_values, *popt)
             result.chi2_red = float(
                 np.sum((residual / sigma) ** 2) / max(len(a_values) - 3, 1)
@@ -283,6 +431,7 @@ def fit_raw_data(ds_summary: xr.Dataset, params: Any) -> Tuple[xr.Dataset, Dict[
         except (RuntimeError, ValueError):
             curve_three[qubit] = np.full_like(a_values, np.nan)
 
+        cov_two = None
         try:
             popt2, pcov2 = curve_fit(
                 _model_two_param,
@@ -297,20 +446,58 @@ def fit_raw_data(ds_summary: xr.Dataset, params: Any) -> Tuple[xr.Dataset, Dict[
             perr2 = np.sqrt(np.diag(pcov2))
             result.amplitude_factor_two_param = float(popt2[1])
             result.amplitude_factor_two_param_err = float(perr2[1])
+            cov_two = np.asarray(pcov2, dtype=float)[1:, 1:]
             curve_two[qubit] = _model_two_param(a_values, *popt2)
             if not np.isfinite(result.contrast_at_opt):
                 result.contrast_at_opt = float(popt2[0])
         except (RuntimeError, ValueError):
             curve_two[qubit] = np.full_like(a_values, np.nan)
 
+        # The gain that decides the write-back is the one of the fit the node
+        # trusts (three-parameter by default). It is kept in its own fields so
+        # that "coefficient k" and "position a_opt" can never be swapped again.
+        if params.fit_with_phase and np.isfinite(result.opt_amplitude_factor):
+            gain = float(result.opt_amplitude_factor)
+            gain_err = float(result.opt_amplitude_factor_err)
+            phase = float(result.phase_offset)
+        elif not params.fit_with_phase and np.isfinite(result.amplitude_factor_two_param):
+            gain = float(result.amplitude_factor_two_param)
+            gain_err = float(result.amplitude_factor_two_param_err)
+            phase = 0.0
+            cov_kphi = cov_two
+        else:
+            gain = gain_err = phase = float("nan")
+        result.analysis_gain = gain
+        result.analysis_gain_err = gain_err
+        a_opt = optimal_amplitude_factor(gain, phase)
+        result.amplitude_factor_opt = a_opt
+        if np.isfinite(a_opt) and np.isfinite(gain) and gain != 0.0 and cov_kphi is not None:
+            # d a_opt / d(k, phi); propagating with the covariance instead of
+            # adding the two marginal sigmas in quadrature is what keeps the
+            # error at the review's 0.6% rather than the naive 2.5%.
+            jacobian = np.array([-a_opt / gain, 2.0 / (np.pi * gain)])
+            variance = float(jacobian @ np.asarray(cov_kphi) @ jacobian)
+            result.amplitude_factor_opt_err = float(np.sqrt(max(variance, 0.0)))
+        else:
+            result.amplitude_factor_opt_err = float("nan")
+        result.write_back_factor = write_back_multiplier(gain)
+        (
+            result.write_back_direction_ok,
+            result.peak_factor_before,
+            result.peak_factor_after,
+        ) = write_back_direction(gain, result.write_back_factor)
+
         # x180 asymmetry at the fitted optimum. This is E+ + E- =
         # (1 - cos delta_x) cos delta_y: it measures the pi-pulse residual
         # (node A's knob), NOT the prep residual, and delta_y only enters at
         # second order. It is therefore a warning, never a blocking reason.
-        a_opt = result.opt_amplitude_factor
-        idx = int(np.argmin(np.abs(a_values - a_opt))) if np.isfinite(a_opt) else 0
+        # The model makes this quantity independent of the scan variable, so the
+        # grid point only fixes which sample is read; the point nearest the
+        # fitted gain is kept (as before PHY763-FIX-07) so saved results and new
+        # runs stay comparable.
+        idx = int(np.argmin(np.abs(a_values - gain))) if np.isfinite(gain) else 0
         plus, minus = sub[f"E_{key}_plus"].values, sub[f"E_{key}_minus"].values
-        value = float(plus[idx] + minus[idx]) if np.isfinite(a_opt) else np.nan
+        value = float(plus[idx] + minus[idx]) if np.isfinite(gain) else np.nan
         error = float(_sigma_of_difference(p_plus, p_minus, n_shots)[idx])
         result.x180_asymmetry = value
         result.x180_asymmetry_err = error
@@ -340,9 +527,17 @@ def apply_acceptance(
 ) -> None:
     """Fill the readout fields and decide success for every qubit.
 
-    Success uses the fit selected by ``params.fit_with_phase`` (three-parameter
-    by default). The amplitude ceiling ``S <= 4f - 2`` is acceptance only: a
-    low ceiling points at the readout chain, not at the analysis pulse.
+    Success uses the gain of the fit selected by ``params.fit_with_phase``
+    (three-parameter by default). The amplitude ceiling ``S <= 4f - 2`` is
+    acceptance only: a low ceiling points at the readout chain, not at the
+    analysis pulse.
+
+    The write-back direction is a blocking condition. ``D_X`` is extremal at the
+    correction point, so its first derivative vanishes and a reversed
+    write-back changes the fitted contrast by ~0.1% -- far inside any amplitude
+    tolerance. The direction is therefore taken from the fit parameters
+    (:func:`write_back_direction`) and a factor that does not move the predicted
+    extremum towards ``a = 1`` fails the qubit regardless of how good D_X looks.
 
     Args:
         fit_results: Mapping qubit name -> :class:`AnalysisFitParameters` (mutated).
@@ -376,11 +571,24 @@ def apply_acceptance(
         result.confusion_contrast = float(e_e - e_g)
         result.d_max = d_max_from_confusion(g_g, g_e, e_g, e_e)
 
-        k_used = (
-            result.opt_amplitude_factor
-            if params.fit_with_phase
-            else result.amplitude_factor_two_param
-        )
+        gain = result.analysis_gain
+        if not np.isfinite(gain):
+            gain = (
+                result.opt_amplitude_factor
+                if params.fit_with_phase
+                else result.amplitude_factor_two_param
+            )
+        # The factor is read from the result, not recomputed here: the guard has
+        # to see the number that will actually be applied, otherwise it could
+        # only ever confirm its own arithmetic.
+        factor = result.write_back_factor
+        if not np.isfinite(factor):
+            factor = write_back_multiplier(gain)
+            result.write_back_factor = factor
+        ok, distance_before, distance_after = write_back_direction(gain, factor)
+        result.write_back_direction_ok = ok
+        result.peak_factor_before = distance_before
+        result.peak_factor_after = distance_after
         # (22): the ceiling 4f - 2 is a statement about the RAW fringe, so the
         # fitted amplitude is rescaled by (e_e - g_e) before being compared.
         scale = (e_e - g_e) if result.correction_applied else 1.0
@@ -409,13 +617,23 @@ def apply_acceptance(
             params.min_contrast * attenuation - sigma_factor * sigma_contrast
         )
         reasons = []
-        if not np.isfinite(k_used):
+        if not np.isfinite(gain):
             reasons.append("D_X fit failed")
         else:
-            if abs(k_used - 1.0) > params.success_tolerance_in_amplitude_factor:
+            if abs(gain - 1.0) > params.success_tolerance_in_amplitude_factor:
                 reasons.append(
-                    f"|k-1| = {abs(k_used - 1.0):.4f} exceeds "
+                    f"|k-1| = {abs(gain - 1.0):.4f} exceeds "
                     f"{params.success_tolerance_in_amplitude_factor:.4f}"
+                )
+            if not ok:
+                reasons.append(
+                    f"write-back direction rejected: factor {factor:.6f} would move "
+                    f"the predicted fringe extremum from a = "
+                    f"{fringe_peak_from_gain(gain):.5f} to a = "
+                    f"{fringe_peak_from_gain(gain * factor):.5f}, i.e. |a_peak - 1| "
+                    f"{distance_before:.5f} -> {distance_after:.5f}; the correct "
+                    f"factor is 1/k = {write_back_multiplier(gain):.6f}. At an "
+                    "extremum this defect is invisible in D_X, so it must fail here"
                 )
             if not (contrast_used >= result.contrast_threshold):
                 reasons.append(
@@ -470,8 +688,13 @@ def log_fitted_results(fit_results: Mapping[str, Any], log_callable) -> None:
     for qubit, result in fit_results.items():
         get = result.get if isinstance(result, dict) else lambda k, d=None: getattr(result, k, d)
         log_callable(
-            f"[{qubit}] k(3-param) = {get('opt_amplitude_factor'):.5f} "
-            f"+/- {get('opt_amplitude_factor_err'):.5f}, "
+            f"[{qubit}] k = {get('analysis_gain'):.5f} "
+            f"+/- {get('analysis_gain_err'):.5f} (fit coefficient), "
+            f"a_opt = (1+2phi/pi)/k = {get('amplitude_factor_opt'):.5f} "
+            f"+/- {get('amplitude_factor_opt_err'):.5f}, "
+            f"write-back factor 1/k = {get('write_back_factor'):.6f}, "
+            f"|1/k - 1| = {get('peak_factor_before'):.5f} -> "
+            f"{get('peak_factor_after'):.5f} (direction {'ok' if get('write_back_direction_ok') else 'REJECTED'}), "
             f"k(2-param) = {get('amplitude_factor_two_param'):.5f} "
             f"+/- {get('amplitude_factor_two_param_err'):.5f}, "
             f"S = {get('contrast_amplitude'):.4f} (D_max = {get('d_max'):.4f}, "
@@ -489,7 +712,11 @@ __all__ = [
     "AnalysisFitParameters",
     "apply_acceptance",
     "fit_raw_data",
+    "fringe_peak_from_gain",
     "log_fitted_results",
+    "optimal_amplitude_factor",
     "process_raw_dataset",
     "stream_tag",
+    "write_back_direction",
+    "write_back_multiplier",
 ]

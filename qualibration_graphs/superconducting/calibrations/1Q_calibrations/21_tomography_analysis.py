@@ -59,10 +59,18 @@ axis.  Both states are prepared with the amplitude calibrated by 20_tomography_p
     D_X(a) = M1 - M2 = (1 + cos(delta_x)) cos((pi/2)(a k - 1) - delta_y)
 
 D_X is extremal at a k = 1 (ideal value 2), so the whole fringe is fitted with a
-free amplitude S, a free factor k and -- by default -- a free phase phi.  Only k is
-written back: ``q.xy.operations["analysis_y90"].amplitude *= k``.  The two-parameter
-fit (phi pinned to 0) is always reported next to the three-parameter one, because
-the phase absorbs the prep residual delta_y at the price of a larger sigma_k.
+free amplitude S, a free factor k and -- by default -- a free phase phi.  The
+fitted k is a coefficient, not a position on the scan axis: it is written back as
+``q.xy.operations["analysis_y90"].amplitude *= (1 / k)``, which makes the pulse
+play exactly pi/2 at a = 1.  The measured fringe extremum is reported separately
+as ``a_opt = (1 + 2 phi/pi) / k``; the difference between the two is the
+preparation phase residual, which an amplitude knob cannot remove.  The two- and
+three-parameter fits are always reported side by side, because the phase absorbs
+the prep residual delta_y at the price of a larger sigma_k.
+
+The write-back direction is checked from the fit parameters and blocks success:
+the fringe is extremal there, so a reversed factor costs only 0.1% of the
+contrast and no amplitude tolerance can see it.
 
 Every sweep point keeps per-shot data in ``node.results["raw"]``.
 
@@ -72,7 +80,7 @@ Prerequisites:
     - Having a confusion matrix from 07_iq_blobs.
 
 State update:
-    - qubit.xy.operations["analysis_y90"].amplitude *= k  (only this field)
+    - qubit.xy.operations["analysis_y90"].amplitude *= (1 / k)  (only this field)
 """
 
 # NOTE: no Quam.load() at import time.
@@ -424,7 +432,15 @@ def plot_data(node: QualibrationNode[Parameters, Quam]):
 # %% {Update_state}
 @node.run_action(skip_if=node.parameters.simulate)
 def update_state(node: QualibrationNode[Parameters, Quam]):
-    """Multiply the analysis amplitude by k when the fit succeeded."""
+    """Multiply the analysis amplitude by 1/k when the fit succeeded.
+
+    The factor is read from the recorded fit, never recomputed from the fit
+    coefficient here: ``1/k`` is what removes the rotation error, while ``k`` is
+    the coefficient of the scan variable inside the fringe argument and would
+    double the error instead. A result that carries no ``write_back_factor`` (a
+    run saved before PHY763-FIX-07) or whose direction guard failed is left
+    untouched and logged, never written with a guessed factor.
+    """
     with node.record_state_updates():
         recorded = node.results.get("amplitude_before")
         for qubit in node.namespace["qubits"]:
@@ -432,7 +448,7 @@ def update_state(node: QualibrationNode[Parameters, Quam]):
             # Only node.results and the machine state are read here: the
             # operation_names namespace key exists only after create_qua_program.
             # The amplitude recorded at acquisition time wins over the machine
-            # value, so replaying the same dataset cannot apply k twice.
+            # value, so replaying the same dataset cannot apply the factor twice.
             names = ensure_tomography_operations(qubit)
             operation = qubit.xy.operations[names["analysis"]]
             amplitude_before, amplitude_source = resolve_amplitude_before(
@@ -449,15 +465,29 @@ def update_state(node: QualibrationNode[Parameters, Quam]):
             if node.outcomes.get(qubit.name) == "failed":
                 result["amplitude_after"] = amplitude_before
                 continue
-            k = float(
-                result["opt_amplitude_factor"] if node.parameters.fit_with_phase
-                else result["amplitude_factor_two_param"]
+            factor = result.get("write_back_factor")
+            if factor is None or not np.isfinite(float(factor)) or float(factor) <= 0.0:
+                result["amplitude_after"] = amplitude_before
+                node.log(
+                    f"[{qubit.name}] no usable write_back_factor in the saved fit "
+                    "(saved before PHY763-FIX-07?); the analysis amplitude is left "
+                    "untouched",
+                    level="warning",
+                )
+                continue
+            factor = float(factor)
+            number = lambda key: (  # noqa: E731 - local, formatting only
+                float(result[key]) if result.get(key) is not None else float("nan")
             )
-            operation.amplitude = amplitude_before * k
+            operation.amplitude = amplitude_before * factor
             result["amplitude_after"] = float(operation.amplitude)
             node.log(
                 f"[{qubit.name}] analysis_y90.amplitude {amplitude_before:.6g} -> "
-                f"{result['amplitude_after']:.6g} (k = {k:.5f}, base from "
+                f"{result['amplitude_after']:.6g} (write-back factor 1/k = {factor:.6f}, "
+                f"k = {number('analysis_gain'):.5f}, a_opt = "
+                f"{number('amplitude_factor_opt'):.5f}, "
+                f"|1/k - 1| {number('peak_factor_before'):.5f} -> "
+                f"{number('peak_factor_after'):.5f}, base from "
                 f"{amplitude_source}); "
                 f"prep_y90 = {float(qubit.xy.operations['prep_y90'].amplitude):.6g} (untouched)"
             )

@@ -394,10 +394,16 @@ def _run_update_state(path: Path, operation_name: str, factor_key: str, outcome:
 
 
 def test_update_state_replay_is_idempotent():
-    """Two replays of one dataset leave the amplitude at before * c* (once)."""
+    """Two replays of one dataset leave the amplitude at before * factor (once).
+
+    Node B's factor is the recorded ``write_back_factor`` (``1/k``), not the fit
+    coefficient: since PHY763-FIX-07 the node multiplies by the factor the
+    analysis decided on, and the analysis rejects a factor that points the wrong
+    way. The idempotence statement is unchanged: three runs, one multiplication.
+    """
     for path, operation_name, factor_key in (
         (NODE_A, "prep_y90", "opt_common_factor"),
-        (NODE_B, "analysis_y90", "amplitude_factor_two_param"),
+        (NODE_B, "analysis_y90", "write_back_factor"),
     ):
         results, amplitudes, _ = _run_update_state(path, operation_name, factor_key, "successful")
         expected = 0.25 * 0.95

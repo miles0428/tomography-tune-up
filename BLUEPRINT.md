@@ -64,7 +64,7 @@ confusion 元素的行／列語意（與 `iq_blobs/analysis.py:170-173` 一致�
 12. 對 c 線性最小平方擬合取零點得 c*；D_Z(c*) = 0 等價於 δ_y = 0（因 1 + cos δ_x ≠ 0）
 13. 寫回：`prep_y90.amplitude *= c*`
 14. 驗收：δ_x = arcsin(L4)
-15. 驗收（讀端，兩側都要閉合）：(a) 實測的**未修正** S_Z 掃描平均必須等於 confusion 預測的 `2(e_g − g_e)`，容差取該平均值的統計誤差 3σ；(b) confusion 修正後 S_Z 的**掃描平均**必須 ≤ 0.05（500 shots 下約 5σ 的雜訊）。兩者都是實測量；不得把 S_Z 的直線擬合外插到 D_Z 零點當驗收（S_Z 與 D_Z 同為 sin δ_y(c) 的正比，該外插恆為 0，見 §11 F5-1）。
+15. 驗收（讀端，兩側都要閉合）：(a) 實測的**未修正** S_Z 掃描平均必須等於 confusion 預測的 `2(e_g − g_e)`，容差取**合成 σ**（掃描平均的統計誤差 ⊕ 矩陣兩列的 binomial 誤差 `2√(σ²(g_e)+σ²(e_g))`）的 3 倍，上限 `max_abs_sum_hard_cap = 0.15`；(b) confusion 修正後 S_Z 的**掃描平均**必須 ≤ `min(0.15, max(0.05, 3·σ_total))`，其中 `σ_total` 同樣合成掃描與矩陣兩項（矩陣項經修正槓桿放大，實測 0.0249，是掃描項的 2.6 倍）。固定 0.05 只值 2.0σ，在乾淨資料上約 4.5% 假失敗，PHY763-FIX-07 已改為 σ 形式並保留硬上限（見 §12）。兩者都是實測量；不得把 S_Z 的直線擬合外插到 D_Z 零點當驗收（S_Z 與 D_Z 同為 sin δ_y(c) 的正比，該外插恆為 0，見 §11 F5-1）。
 16. 驗收：L3 → 0（控制線）
 
 節點 B：
@@ -73,7 +73,7 @@ confusion 元素的行／列語意（與 `iq_blobs/analysis.py:170-173` 一致�
 18. 理想：D_X(a) = 2·sin((π/2)·a·k)，a·k = 1 時等於 2
 19. 擬合：D_X(a) = S·cos((π/2)(a k − 1) − φ)，S、k、φ 三個自由參數，argmax 只當初值。σ_k 實測：兩參數版 0.40%、三參數版 1.41%（41 點 × 500 shots，本 repo 實測，見 §6）。預設三參數（去偏），報告同時印兩參數版。
 20. A 殘留到 B 的偏量（兩參數版）：k_fit − 1 = −(2/π)·δ_y；δ_y = 0.05 rad → 0.9682（實測 0.9666 ± 0.0042；5000 shots 時 0.9706 ± 0.0010）
-21. 寫回：`analysis_y90.amplitude *= k`
+21. 寫回：`analysis_y90.amplitude *= (1 / k)`。`k` 是**係數**（a=1 時實際轉了幾倍 π/2），不是掃描軸上的位置：a 乘在擬合引數內，峰在 `a_p = (1 + 2φ/π)/k`。把 `k` 當位置寫回（PHY763-FIX-07 前的 `*= k`）會把旋轉角誤差從 +2.39% 推到 +4.84%，且因極值處一階導數為零，D_X 只掉 0.0019、0.20 容差完全看不到。寫回方向必須由擬合參數守門（`write_back_direction`）：修正後預測峰位沒有更靠近 1 就不得 success。
 22. 驗收（讀端上限，另加下界）：`S_raw ≤ 4f − 2 = 2(1 − g_e − e_g)` 仍是上限；下界**不是**固定 1.6，而是 `S_raw ≥ min_contrast·A − 2σ_S`，其中 `A = ½(1 + cos δ_x,edge)·cos|φ|` 是在容差邊界（δ_x = 0.10 rad、|φ| ≤ 0.10 rad）的預期衰減，σ_S 是擬合振幅的誤差。`min_contrast = 1.6` 只在 δ_x = φ = 0 時等於 4f − 2；邊界上 f = 0.90 的好 qubit 給 1.590，固定門檻會把它判 failed（見 §11 F5-4）。S_raw 是**未修正尺度**的值（修正後的振幅固定在 2 附近，不能直接比上限）。
 
 ## 3. 共用模組與介面凍結
@@ -104,7 +104,7 @@ tests/synthetic/{make_dataset,test_prep_analysis,test_analysis_analysis}.py
 
 ### 3.3 參數類別（欄位與預設為對外承諾）
 
-節點 A `NodeSpecificParameters`：`operation_prep="prep_y90"`、`operation_x180="x180"`、`operation_projection="x90"`、`num_shots=500`、`min_common_factor=0.80`、`max_common_factor=1.20`、`common_factor_step=0.01`（41 點，1.00 在格點上）、`use_confusion_correction=True`、`min_confusion_contrast=0.10`、`success_tolerance_in_common_factor=0.20`、`max_abs_sum_at_opt=0.05`（修正後 S_Z 的**掃描平均**上限）、`sum_offset_tolerance_sigmas=3.0`（未修正 S_Z 平均對 2(e_g − g_e) 的容差，以 σ 計）、`min_abs_slope=2.5`、`max_abs_slope=3.7`、`max_abs_x180_deviation=0.10`、`max_abs_control_line=0.10`。
+節點 A `NodeSpecificParameters`：`operation_prep="prep_y90"`、`operation_x180="x180"`、`operation_projection="x90"`、`num_shots=500`、`min_common_factor=0.80`、`max_common_factor=1.20`、`common_factor_step=0.01`（41 點，1.00 在格點上）、`use_confusion_correction=True`、`min_confusion_contrast=0.10`、`success_tolerance_in_common_factor=0.20`、`max_abs_sum_at_opt=0.05`（修正後 S_Z 閘的**標稱下限**，不再是整道閘）、`sum_gate_sigmas=3.0`（該閘允許的合成 σ 數）、`max_abs_sum_hard_cap=0.15`（兩道 S_Z 閘的絕對上限）、`confusion_num_shots=1000`（產生矩陣那次 07 的每態 shots，用來算矩陣元素的 binomial σ）、`sum_offset_tolerance_sigmas=3.0`（未修正 S_Z 平均對 2(e_g − g_e) 的容差，以合成 σ 計）、`min_abs_slope=2.5`、`max_abs_slope=3.7`、`max_abs_x180_deviation=0.10`、`max_abs_control_line=0.10`。
 
 節點 B `NodeSpecificParameters`：`operation_prep="prep_y90"`、`operation_x180="x180"`、`operation_analysis="analysis_y90"`、`num_shots=500`、`min_amplitude_factor=0.50`、`max_amplitude_factor=1.50`、`amplitude_factor_step=0.025`（41 點）、`use_confusion_correction=True`、`min_confusion_contrast=0.10`、`fit_with_phase=True`、`min_contrast=1.6`（標稱 4f − 2，只在理想前置下等號）、`min_contrast_sigmas=2.0`（下界再減幾個 σ_S）、`max_abs_x180_deviation=0.10`（節點 A 的 δ_x 容差，只用來估對比衰減）、`x180_asymmetry_sigmas=3.0`（`|E+ + E−|` 的**警告**門檻，以 σ 計）、`success_tolerance_in_amplitude_factor=0.20`、`max_abs_phase_offset=0.10`。
 
@@ -231,6 +231,23 @@ repo 內路徑前綴 `qualibration_graphs/superconducting/` 直接對到 `qolab-
 | F5-4（NEW-4） | `S_raw ≥ 1.6` 只在 δ_x = φ = 0 等於 4f − 2；容差邊界（δ_x = 0.10、φ = 0.10）的好 qubit 給 1.590，被誤判 failed | 下界改為 `1.6·½(1+cos δ_x,edge)·cos|φ| − 2σ_S`，並把 `contrast_threshold` 寫進結果與 log | `test_contrast_bound_follows_the_tolerance_edge`（f = 0.90、δ_x = δ_y = 0.10、S_raw = 1.5957、bound = 1.5760 → success） |
 | F5-5（Q-1／Q-2） | 新 operation 的物件建立在 `record_state_updates()` 之外（stub 只記簡單型別），物件永無機會進 state；`custom_param` 的溯源行在 `modes.external` 被跳過，GUI 上機看不到 | `custom_param`、`create_qua_program`、`update_state` 內的 `ensure_tomography_operations*` 全部移進 `record_state_updates()`；新增 `log_operation_provenance` action（`skip_if=not node.modes.external`）補上 GUI 路徑 | `test_both_nodes_log_provenance_in_custom_param`（既有）＋ 節點原始碼 AST 檢查；真持久化只能上機驗（見 §8） |
 | F5-6（BLUEPRINT 機時） | 「T1 未給、reset 10 µs」那組寫成 A ≈ 2.2 s／B ≈ 1.1 s（等於 27 µs 週期），與 15.16 µs 差 1.8 倍；且只寫了一種 reset | §6 改為兩種型態的表格（thermal 5·T1 → 55.16 µs；active 10 µs → 15.16 µs），總時分別 4.52/2.26 s 與 1.24/0.62 s | 文件數字以 `41×線數×500×週期` 複算（見報告） |
+
+## 12. 審查修正紀錄（PHY763-FIX-07，2026-12-01，實機複審）
+
+來源：`.task_state/reviewer_phy763-AB-theory_20261201.md`（獨立重推節點 B 理論、自寫最小平方／MC 重算存檔 per-shot 資料）。物理判準（L1..L4、D_Z、S_Z、c\*、4f − 2、k/m/φ 的定義）一字未動；改的是**寫回方向**與**驗收的誤差模型**。
+
+| # | 原缺陷 | 修正 | 擋住復發的測試 |
+|---|---|---|---|
+| F7-1 | `update_state` 寫回 `amplitude *= k`，但模型把 `a` 乘在引數內，最佳點在 `a = 1/k`。實測 Q2：峰位 0.9971 ± 0.0057、k = 1.02446，寫回把旋轉角誤差由 +2.39% 推到 +4.84%，D_X 只掉 0.0019（極值處一階導數為零）→ `success_tolerance = 0.20` 完全看不到 | 寫回改為 `amplitude *= (1/k)`；`AnalysisFitParameters` 分成 `analysis_gain`（係數 k）與 `amplitude_factor_opt = (1 + 2φ/π)/k`（實測峰位）兩個名字，`write_back_factor = 1/k` 另存；`opt_amplitude_factor` 降為只讀舊存檔的 deprecated 別名 | `test_writeback_direction.py`：峰值在 a=0.98 的合成 fringe 必須乘 1/k（突變：`write_back_multiplier` 回傳 k → 3 支紅）、真實 `update_state` 呼叫點（突變：節點改乘 `analysis_gain` → 紅） |
+| F7-2 | 寫回方向錯了也判 success（靜默） | `write_back_direction(gain, factor)`：以 `\|1/k − 1\|` 在修正前後的變化為準，沒有變近就判 failed；`apply_acceptance` 把方向列為阻斷理由，`update_state` 不寫回 | `test_reversed_write_back_is_not_success`（把 factor 換回 k 必須 failed，且只因方向而 failed；突變：拿掉 `if not ok` → 紅） |
+| F7-3 | 節點 A 的 S_Z 驗收是**固定 0.05、不帶 σ**，第二道閘的 σ 也只有掃描項。σ_matrix = 0.0249／合成 0.0267 下，0.05 只值 2.0σ（完美資料約 4.5% 假失敗）；本次 6.45σ 合成後是 2.63σ 卻仍判 failed | 兩道 S_Z 閘都改為 `min(0.15, max(0.05, 3σ_total))`：σ_total 由掃描平均統計誤差與 confusion 兩列 binomial 誤差平方和合成（`confusion_sigma_of_corrected_sum` / `confusion_sigma_of_raw_offset`），保留 0.05 物理下限與 0.15 硬上限（避免大 σ 把閘關掉）；矩陣 shots 由 `confusion_num_shots` 宣告 | `test_sigma_gates.py`：2.6σ 且超過舊 0.05 的案例必須 success（突變：閘(i) 改回 0.05 → 紅；閘(ii) σ 只留掃描項 → 紅）、5σ 必須 failed、50-shot 矩陣必須被硬上限擋住（突變：拿掉 min(hard_cap) → 紅）、兩條 σ 公式釘在複審的 0.0249／0.0217 |
+
+離線回放（同一份存檔 per-shot 資料，`scripts/replay_archived_analysis.py`）：
+
+| 節點 | 修前 | 修後 |
+|---|---|---|
+| A `#14_20_tomography_prep_230815` | `failed`（S_Z_corr 0.0717 > 0.05；raw 殘差 6.4σ） | `success`（σ_total 0.0268、bound 0.0803；殘差 2.63σ） |
+| B `#15_21_tomography_analysis_001208` | `success`，乘 k → 0.046324（旋轉角 +4.84%） | `success`，乘 1/k = 0.976128 → 0.044139（旋轉角 0），方向守門 ok |
 
 ## 附錄 A：qolab-start 事實（行號）
 
