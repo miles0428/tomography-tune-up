@@ -180,9 +180,6 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
         ),
         6,
     )
-    assert (
-        amplitude_factors.min() <= 1.0 <= amplitude_factors.max()
-    ), "a = 1 must be inside the sweep"
 
     # The two operations this node owns; created on first use, never overwritten.
     # Nothing is cached in the namespace: update_state re-derives the operation

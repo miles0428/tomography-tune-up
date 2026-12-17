@@ -13,14 +13,14 @@
 
 ## (A) 本機離線：不需要 QPU、不需要 state
 
-節點檔的 `Quam.load()` 只出現在 `custom_param` / `create_qua_program` / `update_state` 的函式體內（`20_tomography_prep.py:73-75` 有註記），所以**匯入與分析層測試完全不需要晶片狀態**。合成的 51 支測試只碰 `calibration_utils` 的 `process_raw_dataset` / `fit_raw_data` 與部署脚本的檔案系統行為。
+節點檔的 `Quam.load()` 只出現在 `custom_param` / `create_qua_program` / `update_state` 的函式體內（`20_tomography_prep.py:73-75` 有註記），所以**匯入與分析層測試完全不需要晶片狀態**。合成的 85 支測試只碰 `calibration_utils` 的 `process_raw_dataset` / `fit_raw_data` 與部署脚本的檔案系統行為。
 
 ### A-1 借用 `qolab-start` 的 `.venv`
 
 本 repo 沒有自己的虛擬環境（`.gitignore` 亦排除 `.venv/`）。用同層的 `qolab-start/.venv`：
 
 ```bash
-cd "/Volumes/YC_SSD_1TB/Projects/PHY763 Final/phy763-tomography-tuneup"
+cd phy763-tomography-tuneup
 QOLAB="../qolab-start"
 "$QOLAB/.venv/bin/python" --version          # → Python 3.12.14（實測）
 ```
@@ -28,12 +28,12 @@ QOLAB="../qolab-start"
 ### A-2 跑測試（唯一需要記的一條）
 
 ```bash
-cd "/Volumes/YC_SSD_1TB/Projects/PHY763 Final/phy763-tomography-tuneup"
+cd phy763-tomography-tuneup
 PYTHONPATH=qualibration_graphs/superconducting \
   ../qolab-start/.venv/bin/python -m pytest tests/synthetic -q
 ```
 
-本機實測尾行：`51 passed, 17 warnings in 4.01s`（43 支節點／分析測試 ＋ 8 支部署脚本測試）。
+本機實測尾行：`85 passed, 25 warnings in 3.48s`（77 支節點／分析測試 ＋ 8 支部署脚本測試）。
 
 `PYTHONPATH` 指本 repo 的 `qualibration_graphs/superconducting` 是為了讓 `calibration_utils.*` 可 import；上游的 `calibration_utils` 沒有 `__init__.py`，所以兩個根會併成同一個 namespace package。實測（兩根同時給）：
 
@@ -76,7 +76,7 @@ cd /path/to/qolab-start && .venv/bin/python --version
 find /path/to/qolab-start -name state.json
 ```
 
-本機現況（供對照）：`~/.qualibrate/config.toml` 是 `project = "demo_project"`、`calibration_library.folder = /Users/ycchung/.qualibrate/calibrations`，且 **沒有 `[quam] state_path`**；整個 `qolab-start` 內 `find` 不到任何 `state.json`。也就是說：本機這台只能跑 (A)，(B) 要在 lab 機從 B-1 做起。
+本機現況（供對照）：`~/.qualibrate/config.toml` 是 `project = "demo_project"`、`calibration_library.folder = ~/.qualibrate/calibrations`，且 **沒有 `[quam] state_path`**；整個 `qolab-start` 內 `find` 不到任何 `state.json`。也就是說：本機這台只能跑 (A)，(B) 要在 lab 機從 B-1 做起。
 
 ### B-1 重建 Python 環境（`uv sync`）
 

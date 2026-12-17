@@ -26,7 +26,7 @@ PHY 763 期末專案（Tomography Tune Up）新增的兩個 Qualibrate 節點。
 本 repo 沒有自己的虛擬環境。所有指令都用 `qolab-start` 底下的 `.venv`（Python 3.12.14、qualibrate 1.5.1、qm-qua 1.4.1）：
 
 ```
-QOLAB="/Volumes/YC_SSD_1TB/Projects/PHY763 Final/qolab-start"
+QOLAB="../qolab-start"
 "$QOLAB/.venv/bin/python" --version
 ```
 
@@ -66,7 +66,7 @@ export PYTHONPATH="$QOLAB/qualibration_graphs/superconducting:$PYTHONPATH"
 PYTHONPATH=qualibration_graphs/superconducting "$QOLAB/.venv/bin/python" -m pytest tests/synthetic -q
 ```
 
-目前 **51 支**（43 支節點與分析測試 ＋ 8 支部署脚本測試），本機實跑 `51 passed`。注入誤差、回收值、容差、控制組與兩顆節點實測的驗收數字見 `BLUEPRINT.md` §6；部署脚本的行為（`--check` 不寫檔、幂等、拒繞、只刪自己的連結）另見 `SETUP.md` §B-4。
+目前 **85 支**（77 支節點與分析測試 ＋ 8 支部署脚本測試），本機實跑 `85 passed`。注入誤差、回收值、容差、控制組與兩顆節點實測的驗收數字見 `BLUEPRINT.md` §6；部署脚本的行為（`--check` 不寫檔、幂等、拒繞、只刪自己的連結）另見 `SETUP.md` §B-4。
 
 ## repo 內不含什麼
 

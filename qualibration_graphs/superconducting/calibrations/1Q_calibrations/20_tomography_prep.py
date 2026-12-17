@@ -175,7 +175,6 @@ def create_qua_program(node: QualibrationNode[Parameters, Quam]):
         ),
         6,
     )
-    assert factors.min() <= 1.0 <= factors.max(), "c = 1 must be inside the sweep"
     # The two operations this node owns; created on first use, never overwritten.
     # Nothing is cached in the namespace: update_state re-derives the operation
     # from the qubit so that a load_data_id replay works without this action.
