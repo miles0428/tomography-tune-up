@@ -1,87 +1,87 @@
 # phy763-tomography-tuneup
 
-PHY 763 期末專案（Tomography Tune Up）新增的兩個 Qualibrate 節點。本 repo **只含新節點**，不含晶片 state、不含 wiring、不含 `.venv`、不含任何量測資料。
+Two Qualibrate nodes added for the PHY 763 final project (Tomography Tune Up). This repo **contains only the new nodes** — no chip state, no wiring, no `.venv`, and no measurement data.
 
-## 這是什麼
+## What this is
 
-| 節點 | 檔案 | 做什麼 | 寫回 |
+| Node | File | What it does | Writes back |
 |---|---|---|---|
-| A `20_tomography_prep` | `qualibration_graphs/superconducting/calibrations/1Q_calibrations/20_tomography_prep.py` | 掃 `prep_y90` 的共同振幅因子 c，使 Z 基底兩態期望值之和 $D_Z(c)$ 過零（另兩條線只當控制），零點即製備 π/2 的振幅修正 | `q.xy.operations["prep_y90"].amplitude` |
-| B `21_tomography_analysis` | `qualibration_graphs/superconducting/calibrations/1Q_calibrations/21_tomography_analysis.py` | 掃 `analysis_y90` 的振幅並對整條 fringe 擬合（峰值只當初值，因為極值點一階導數為零），判準是對比 $S \approx 4f-2$ 且相位殘留小 | `q.xy.operations["analysis_y90"].amplitude` |
+| A `20_tomography_prep` | `qualibration_graphs/superconducting/calibrations/1Q_calibrations/20_tomography_prep.py` | Sweeps the shared amplitude factor c of `prep_y90` so that the sum of the Z-basis two-state expectation values $D_Z(c)$ crosses zero (the other two lines serve only as controls); the zero crossing is the amplitude correction for π/2 preparation | `q.xy.operations["prep_y90"].amplitude` |
+| B `21_tomography_analysis` | `qualibration_graphs/superconducting/calibrations/1Q_calibrations/21_tomography_analysis.py` | Sweeps the amplitude of `analysis_y90` and fits the whole fringe (the peak serves only as an initial value, because the first derivative is zero at an extremum); the criterion is contrast $S \approx 4f-2$ with a small residual phase | `q.xy.operations["analysis_y90"].amplitude` |
 
-兩節點的介面、判準、數學式、已知限制與未決清單全部凍結在 `BLUEPRINT.md`。改動前先讀它；它是唯一契約。
+The interfaces, criteria, mathematical formulas, known limitations, and open-item list of both nodes are all frozen in `BLUEPRINT.md`. Read it before making changes; it is the sole contract.
 
-## 前提（前置校準）
+## Prerequisites (prior calibrations)
 
-本 repo 的節點不重做前兩段，前兩段用 `qolab-start` 的既有節點：
+The nodes in this repo do not redo the first two stages; the first two stages use the existing nodes from `qolab-start`:
 
-1. `04b_power_rabi` — π 脈衝振幅（x180）。`07_iq_blobs.py:38`、`:42` 把它列為 prerequisite。
-2. `07_iq_blobs` — 判別門檻與 confusion matrix，寫回 `qubit.resonator.confusion_matrix`（`07_iq_blobs.py:259-260`）。
+1. `04b_power_rabi` — π pulse amplitude (x180). `07_iq_blobs.py:38` and `:42` list it as a prerequisite.
+2. `07_iq_blobs` — discrimination threshold and confusion matrix, written back to `qubit.resonator.confusion_matrix` (`07_iq_blobs.py:259-260`).
 
-執行順序：04b → 07 → A → B。B 只寫回 `analysis_y90`（分析位置），不動製備角，所以 B 之後**不必**回頭重跑 A；
-反過來，A 改了製備振幅就必須重跑 B（B 的判準假設製備已校準）。理由見 `BLUEPRINT.md` §4.2。
+Execution order: 04b → 07 → A → B. B writes back only `analysis_y90` (the analysis location) and does not touch the preparation angle, so after B there is **no need** to go back and rerun A;
+conversely, once A changes the preparation amplitude, B must be rerun (B's criterion assumes the preparation is calibrated). For the rationale, see `BLUEPRINT.md` §4.2.
 
-## 環境：指向 qolab-start 的 .venv
+## Environment: point at qolab-start's .venv
 
-本 repo 沒有自己的虛擬環境。所有指令都用 `qolab-start` 底下的 `.venv`（Python 3.12.14、qualibrate 1.5.1、qm-qua 1.4.1）：
+This repo has no virtual environment of its own. All commands use the `.venv` under `qolab-start` (Python 3.12.14, qualibrate 1.5.1, qm-qua 1.4.1):
 
 ```
 QOLAB="../qolab-start"
 "$QOLAB/.venv/bin/python" --version
 ```
 
-節點檔要 import `quam_config`（`04b_power_rabi.py:15`）與 `calibration_utils`（`:16-23`），兩者都在 `qolab-start/qualibration_graphs/superconducting/` 底下。因此執行時的 sys.path 必須含那兩個目錄的父層，例如：
+The node files import `quam_config` (`04b_power_rabi.py:15`) and `calibration_utils` (`:16-23`), both of which live under `qolab-start/qualibration_graphs/superconducting/`. Therefore the runtime sys.path must include the parent of those two directories, for example:
 
 ```
 export PYTHONPATH="$QOLAB/qualibration_graphs/superconducting:$PYTHONPATH"
 ```
 
-`Quam.load()` 讀的是 qualibrate 的 `[quam] state_path` 或 cwd；**不要在 `qolab-start` 的 repo 根目錄載節點**，那裡會把 `Tutorials/` 的無關 JSON 一起吃進來（實測錯誤：`Unexpected attribute '_default' in Quam`）。
+`Quam.load()` reads qualibrate's `[quam] state_path` or the cwd; **do not load the nodes from the `qolab-start` repo root**, where unrelated JSON under `Tutorials/` would be pulled in as well (observed error: `Unexpected attribute '_default' in Quam`).
 
-## 把節點放進 qolab-start
+## Putting the nodes into qolab-start
 
-本 repo 的目錄結構與 `qolab-start/qualibration_graphs/superconducting/` 一一對應，部署是同相對路徑的 symlink（不複製、不改 qolab-start 的 git 內容）：
+This repo's directory structure corresponds one-to-one with `qolab-start/qualibration_graphs/superconducting/`; deployment uses symlinks at the same relative paths (no copying, and no changes to qolab-start's git contents):
 
 ```
-"$QOLAB/.venv/bin/python" scripts/install_into_qolab_start.py --check  --qolab-start "$QOLAB"  # 只列出將建立的連結
-"$QOLAB/.venv/bin/python" scripts/install_into_qolab_start.py --apply  --qolab-start "$QOLAB"  # 建立 symlink
-"$QOLAB/.venv/bin/python" scripts/uninstall_from_qolab_start.py --apply --qolab-start "$QOLAB"  # 只刪指向本 repo 的連結
+"$QOLAB/.venv/bin/python" scripts/install_into_qolab_start.py --check  --qolab-start "$QOLAB"  # only lists the links that would be created
+"$QOLAB/.venv/bin/python" scripts/install_into_qolab_start.py --apply  --qolab-start "$QOLAB"  # creates symlinks
+"$QOLAB/.venv/bin/python" scripts/uninstall_from_qolab_start.py --apply --qolab-start "$QOLAB"  # removes only links pointing to this repo
 ```
 
-`--qolab-start` 也可由 `QOLAB_START`／`QOLAB` 環境變數提供（脚本沒有硬編絕對路徑）。連結五項：兩個節點檔、`calibration_utils/tomography_common`、`tomography_prep`、`tomography_analysis`。
+`--qolab-start` can also be provided by the `QOLAB_START`/`QOLAB` environment variables (the scripts have no hard-coded absolute paths). Five links: the two node files, `calibration_utils/tomography_common`, `tomography_prep`, `tomography_analysis`.
 
-- 幂等：重跑 `--apply` 不重建既有連結。
-- 拒繞：目標已存在且不是指向本 repo 的連結時，`--check`／`--apply` 都回 exit 1，**整個 apply 不做任何寫入**。
-- 反安裝只刪指向本 repo 的連結；真檔案與別人的連結一律不碰。
+- Idempotent: rerunning `--apply` does not recreate existing links.
+- Refuses to bypass: if the target already exists and is not a link pointing to this repo, both `--check` and `--apply` exit 1, and **the entire apply performs no writes**.
+- Uninstall removes only links pointing to this repo; real files and other people's links are never touched.
 
-環境的完整說明（本機離線 vs 實驗室機、`state.json` 與 `[quam] state_path`、首跑檢查點）見 **`SETUP.md`**。
+For the full description of the environment (local offline vs. lab machine, `state.json` and `[quam] state_path`, first-run checkpoints), see **`SETUP.md`**.
 
-`qolab-start` 內的節點只要放進 `calibrations/1Q_calibrations/` 就會被自動發現，不需註冊（`calibrations/README.md:97`）。
+Nodes inside `qolab-start` are auto-discovered as soon as they are placed in `calibrations/1Q_calibrations/`; no registration is needed (`calibrations/README.md:97`).
 
-## 跑合成資料測試
+## Running the synthetic-data tests
 
-不需要 QOP、不需要 `state.json`、不需要 GUI。測試只呼叫 `calibration_utils` 的 `process_raw_dataset`／`fit_raw_data` 與部署脚本的檔案系統行為（analysis 模組不得 import `qm.qua` 或 `quam`）：
+No QOP, no `state.json`, and no GUI are needed. The tests only call `calibration_utils`'s `process_raw_dataset`/`fit_raw_data` and the deployment scripts' filesystem behavior (the analysis module must not import `qm.qua` or `quam`):
 
 ```
 PYTHONPATH=qualibration_graphs/superconducting "$QOLAB/.venv/bin/python" -m pytest tests/synthetic -q
 ```
 
-目前 **85 支**（77 支節點與分析測試 ＋ 8 支部署脚本測試），本機實跑 `85 passed`。注入誤差、回收值、容差、控制組與兩顆節點實測的驗收數字見 `BLUEPRINT.md` §6；部署脚本的行為（`--check` 不寫檔、幂等、拒繞、只刪自己的連結）另見 `SETUP.md` §B-4。
+Currently **85 tests** (77 node and analysis tests + 8 deployment-script tests); actually run locally: `85 passed`. Acceptance numbers for injected errors, recovered values, tolerances, control groups, and measurements of the two nodes are in `BLUEPRINT.md` §6; deployment-script behavior (`--check` writes no files, idempotence, refusing to bypass, removing only its own links) is also in `SETUP.md` §B-4.
 
-## repo 內不含什麼
+## What the repo does not contain
 
-- 不含晶片 state（`state.json`、`wiring.json`、`quam_state/`）：那些在 lab 端或 qualibrate 的 `[quam] state_path`，由 `qolab-start` 的 `init_repo.py` / `manage_state_and_wiring.py` 管理。
-- 不含 `.venv`、不含量測資料、不含節點執行結果（存到 qualibrate 的 storage）。
-- 不含 `qolab-start` 的檔案副本；唯一的耦合是 symlink 與 import 路徑。
+- No chip state (`state.json`, `wiring.json`, `quam_state/`): that lives on the lab side or in qualibrate's `[quam] state_path`, managed by `qolab-start`'s `init_repo.py` / `manage_state_and_wiring.py`.
+- No `.venv`, no measurement data, no node execution results (stored in qualibrate's storage).
+- No copies of `qolab-start` files; the only coupling is symlinks and import paths.
 
-## 目錄
+## Directory
 
 ```
-qualibration_graphs/superconducting/calibrations/1Q_calibrations/   # 兩個節點檔
+qualibration_graphs/superconducting/calibrations/1Q_calibrations/   # the two node files
 qualibration_graphs/superconducting/calibration_utils/tomography_prep/
 qualibration_graphs/superconducting/calibration_utils/tomography_analysis/
-scripts/                                                            # 部署脚本（install／uninstall 進 qolab-start）
-SETUP.md                                                            # 環境文件：本機離線 vs 實驗室機
-tests/synthetic/                                                    # 合成資料產生器與測試
-tests/data/                                                         # 產生的測試資料（不進版控）
+scripts/                                                            # deployment scripts (install/uninstall into qolab-start)
+SETUP.md                                                            # environment doc: local offline vs. lab machine
+tests/synthetic/                                                    # synthetic-data generators and tests
+tests/data/                                                         # generated test data (not version-controlled)
 ```
